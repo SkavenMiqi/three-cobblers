@@ -17,7 +17,7 @@ from .storage import data_dir
 
 
 def open_pairing(view):
-    from .ui import button, field, label
+    from .widgets import button, field, label
 
     root = data_dir()
     mobile = platform == 'android'

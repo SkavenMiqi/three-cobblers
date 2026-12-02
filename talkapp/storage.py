@@ -116,7 +116,8 @@ class History:
                         'output_mode': f'INTEGER NOT NULL DEFAULT {DEFAULT_MODE}'},
             'messages': {'parent_id': 'INTEGER', 'selected_child': 'INTEGER',
                          'state': "TEXT NOT NULL DEFAULT 'complete'", 'model': "TEXT NOT NULL DEFAULT ''",
-                         'provider': "TEXT NOT NULL DEFAULT ''", 'error': "TEXT NOT NULL DEFAULT ''"}}
+                         'provider': "TEXT NOT NULL DEFAULT ''", 'error': "TEXT NOT NULL DEFAULT ''",
+                         'diagram_source': 'TEXT'}}
         # Transactional migration: old linear history becomes the initial branch.
         with self.db:
             old = 'parent_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(messages)')}
@@ -439,10 +440,10 @@ class History:
             raise ValueError('找不到当前对话的记录来源')
         self.db.execute('INSERT OR REPLACE INTO progress_notes VALUES (?,?,?)', (leaf, title, text.strip()))
 
-    def progress_notes(self, chat_id, query, *, leaf=None, limit=3):
+    def progress_notes(self, chat_id, query, *, leaf=None, limit=3, recent=False):
         from .memory import terms
         tokens = set(terms(query))
-        if not tokens or self.is_temporary(chat_id):
+        if (not tokens and not recent) or self.is_temporary(chat_id):
             return []
         path = {node['id'] for node in self.path(chat_id, leaf)}
         matches = []
@@ -450,9 +451,10 @@ class History:
             JOIN messages m ON m.id=p.source_id WHERE m.chat_id=? ORDER BY p.source_id DESC''', (chat_id,)):
             if row['source_id'] in path:
                 score = len(tokens & set(terms(row['title'] + ' ' + row['text'])))
-                if score:
+                if score or recent:
                     matches.append((score, dict(row)))
-        matches.sort(key=lambda item: item[0], reverse=True)
+        if not recent:
+            matches.sort(key=lambda item: item[0], reverse=True)
         return [row for _, row in matches[:limit]]
 
     def step_fold(self, chat_id):
@@ -742,11 +744,12 @@ class History:
             self.db.execute("UPDATE chats SET updated=CURRENT_TIMESTAMP WHERE id=?", (chat_id,))
         return message_id
 
-    def checkpoint(self, message_id, text, state='generating', error='', *, image=None):
+    def checkpoint(self, message_id, text, state='generating', error='', *, image=None, diagram_source=None):
         with self.db:
             self.db.execute('UPDATE messages SET text=?,state=?,error=? WHERE id=?', (text, state, error, message_id))
             if state == 'complete' and image:
-                self.db.execute('UPDATE messages SET image=? WHERE id=? AND role=\'assistant\'', (image, message_id))
+                self.db.execute("UPDATE messages SET image=?,diagram_source=? WHERE id=? AND role='assistant'",
+                                (image, diagram_source, message_id))
             if state != 'generating':
                 self.db.execute('UPDATE chats SET updated=CURRENT_TIMESTAMP WHERE id=(SELECT chat_id FROM messages WHERE id=?)', (message_id,))
 
@@ -783,6 +786,28 @@ class History:
         for row in self.db.execute('SELECT * FROM summaries WHERE chat_id=? ORDER BY id DESC', (chat_id,)):
             if row['through_id'] in ids:
                 return dict(row)
+
+    def project_summaries(self, chat_id, *, limit=2, query=None):
+        """Saved summaries from the selected branches of other chats in this project."""
+        from .memory import terms
+        keywords = set(terms(query or ''))
+        if query is not None and not keywords:
+            return []
+        result = []
+        rows = self.db.execute('''SELECT c.id,c.title FROM chats c
+            WHERE c.project_id=(SELECT project_id FROM chats WHERE id=?) AND c.id<>? AND c.temporary=0
+            AND EXISTS (SELECT 1 FROM summaries s WHERE s.chat_id=c.id)
+            ORDER BY c.updated DESC,c.id DESC''', (chat_id, chat_id))
+        for row in rows:
+            summary = self.summary(row['id'], self.path(row['id']))
+            if summary and summary['text'].strip():
+                score = len(keywords & set(terms(row['title'] + ' ' + summary['text'])))
+                if query is None or score >= 2:
+                    result.append((score, {'title': row['title'], 'text': summary['text']}))
+                if query is None and len(result) >= limit:
+                    break
+        result.sort(key=lambda item: item[0], reverse=True)
+        return [item for _, item in result[:limit]]
 
     def clear_summaries(self, chat_id):
         with self.db:

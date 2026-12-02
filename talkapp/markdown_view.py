@@ -1,6 +1,9 @@
 """Lightweight mobile Markdown blocks: text, lists, tables, fenced code and links."""
 import re
 import webbrowser
+from functools import lru_cache
+from itertools import groupby
+from pathlib import Path
 
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
@@ -8,10 +11,32 @@ from kivy.uix.label import Label
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.codeinput import CodeInput
 from kivy.utils import escape_markup
+from PIL import ImageFont
 
 from . import theme
 from .legacy_widgets import DisplayTextInput
 from utils.appearance import state as appearance
+
+
+@lru_cache(maxsize=1)
+def _glyph_fonts():
+    directory = Path(__file__).resolve().parents[1] / 'assets/fonts'
+    fonts = (ImageFont.truetype(str(directory / name), 24)
+             for name in ('roboto_regular.ttf', 'symbols.ttf'))
+    # U+0378 is unassigned and renders using each font's missing-glyph slot.
+    return tuple((font, bytes(font.getmask('\u0378'))) for font in fonts)
+
+
+@lru_cache(maxsize=8192)
+def _needs_symbol_font(char):
+    if char.isascii() or char.isspace():
+        return False
+    (body, body_missing), (symbols, symbols_missing) = _glyph_fonts()
+    glyph = body.getmask(char)
+    if glyph.getbbox() and bytes(glyph) != body_missing:
+        return False
+    glyph = symbols.getmask(char)
+    return bool(glyph.getbbox()) and bytes(glyph) != symbols_missing
 
 
 def inline(text):
@@ -20,7 +45,14 @@ def inline(text):
     text = re.sub(r'\*\*(.+?)\*\*', r'[b]\1[/b]', text)
     text = re.sub(r'`([^`]+)`', r'[color=33ccff]\1[/color]', text)
     text = re.sub(r'&bl;([^\n]+?)&br;\((https?://[^\s)]+)\)', r'[ref=\2][color=33ccff]\1[/color][/ref]', text)
-    return text
+    # Split out generated tags so only visible text is checked, never link targets.
+    parts = re.split(r'(\[[^\]]*\])', text)
+    for index in range(0, len(parts), 2):
+        runs = ((fallback, ''.join(chars)) for fallback, chars in
+                groupby(parts[index], key=_needs_symbol_font))
+        parts[index] = ''.join(f'[font=Symbols]{run}[/font]' if fallback else run
+                               for fallback, run in runs)
+    return ''.join(parts)
 
 
 def blocks(text):
@@ -80,7 +112,8 @@ class MarkdownView(BoxLayout):
     def add_text(self, text):
         lines = text.splitlines()
         table_start = next((i for i in range(len(lines) - 1) if '|' in lines[i] and
-                            re.match(r'^\s*\|?\s*:?-{3,}', lines[i + 1])), None)
+                            re.fullmatch(r'\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*',
+                                         lines[i + 1])), None)
         if table_start is not None:
             end = table_start + 2
             while end < len(lines) and '|' in lines[end] and lines[end].strip():
@@ -106,16 +139,15 @@ class MarkdownView(BoxLayout):
             return
         rendered = []
         for line in text.splitlines():
-            if re.match(r'^\s*\|?\s*:?-{3,}', line):
-                continue
             heading = re.match(r'^(#{1,6})\s+(.+)', line)
             if heading:
                 size = 21 if len(heading[1]) == 1 else 17
                 rendered.append(f'[size={int(dp(size) * appearance.font_scale)}][b]{inline(heading[2])}[/b][/size]')
             elif line.startswith('> '):
                 rendered.append('[color=aaaaaa]│ ' + inline(line[2:]) + '[/color]')
-            elif re.match(r'^\s*[-*+]\s+', line):
-                rendered.append('• ' + inline(re.sub(r'^\s*[-*+]\s+', '', line)))
+            elif item := re.match(r'^([ \t]*)[-*+][ \t]+(.*)$', line):
+                indent, content = item.groups()
+                rendered.append(indent.expandtabs(4) + '- ' + inline(content))
             else:
                 rendered.append(inline(line))
         # Tables retain rows/columns as wrapped text; wide cells remain readable on phones.

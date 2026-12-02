@@ -11,7 +11,7 @@ from .storage import data_dir
 
 
 def open_direct(view):
-    from .ui import button, field, label
+    from .widgets import button, field, label
 
     address_path = data_dir() / 'opencode-direct-address.txt'
     try:

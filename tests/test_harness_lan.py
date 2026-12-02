@@ -9,6 +9,20 @@ from talkapp.pairing_qr import validate_invitation
 
 
 class HarnessLanTests(unittest.TestCase):
+    def test_snapshot_keeps_error_without_reply_and_prioritizes_it_over_long_text(self):
+        error = '等待模型接口响应超时，请稍后重试'
+        failed = {'role': 'assistant', 'state': 'failed', 'text': '', 'error': error,
+                  'image': 'data:image/jpeg;base64,AAAA'}
+        self.assertEqual(harness_collaboration.snapshot([failed]), [['assistant', '【TalkApp 报错】' + error]])
+        path = [{'role': 'user', 'state': 'complete', 'text': '问题' * 1000}] * 25
+        path += [dict(failed, text='部分回答' * 1000)]
+        rows = harness_collaboration.snapshot(path)
+        self.assertTrue(rows[-1][1].startswith('部分回答'))
+        self.assertTrue(rows[-1][1].endswith('【TalkApp 报错】' + error))
+        self.assertLessEqual(len(rows[-1][1].encode('utf-8')), 1600)
+        self.assertLessEqual(sum(len(text.encode('utf-8')) for _, text in rows), 5600)
+        self.assertEqual(harness_collaboration.snapshot([dict(failed, state='generating')]), [])
+
     def test_configure_accepts_unwrapped_opencode_info(self):
         address = lan_pairing.local_address()
         if not address:
@@ -23,7 +37,10 @@ class HarnessLanTests(unittest.TestCase):
             try:
                 harness_lan.pair(phone, host.invitation())
                 harness_lan.configure(phone)
-                self.assertIs(harness_collaboration.observe(phone, 'a' * 32, 1, [['user', '测试']]), True)
+                rows = harness_collaboration.snapshot([{'role': 'assistant', 'state': 'failed', 'text': '', 'error': '模型响应接收超时'}])
+                self.assertIs(harness_collaboration.observe(phone, 'a' * 32, 1, rows), True)
+                saved = lan_pairing._load(root / f"chat-{'a' * 32}.json")
+                self.assertEqual(saved['observed'], [['assistant', '【TalkApp 报错】模型响应接收超时']])
                 api.assert_called_once_with('opencode', 'get', '/api/info', None, timeout=8)
             finally:
                 host.close()

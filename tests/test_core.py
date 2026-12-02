@@ -1,10 +1,12 @@
 import io
 import json
+from http.client import RemoteDisconnected
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 
 from talkapp.client import image_data, messages_for_api, stream_reply
 from talkapp.storage import Config, History
@@ -86,6 +88,28 @@ class CoreTests(unittest.TestCase):
         response = Response(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n')
         with patch('urllib.request.urlopen', return_value=response):
             with self.assertRaisesRegex(ValueError, '连接提前结束'):
+                stream_reply(Config(api_key='test'), [('user', 'hi', None)], values.append, threading.Event())
+        self.assertEqual(values, ['partial'])
+
+    def test_request_distinguishes_no_response_timeout_from_disconnect(self):
+        for failure, message in ((TimeoutError(), '等待模型接口响应超时'),
+                                 (URLError(TimeoutError()), '等待模型接口响应超时'),
+                                 (RemoteDisconnected(), '模型接口在响应前断开连接')):
+            with self.subTest(failure=type(failure).__name__), patch('urllib.request.urlopen', side_effect=failure):
+                with self.assertRaisesRegex(ValueError, message):
+                    stream_reply(Config(api_key='test'), [('user', 'hi', None)], lambda _: None, threading.Event())
+
+    def test_stream_timeout_keeps_text_and_reports_read_stage(self):
+        class Response(io.BytesIO):
+            headers = {'Content-Type': 'text/event-stream'}
+
+            def __iter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+                raise TimeoutError()
+
+        values = []
+        with patch('urllib.request.urlopen', return_value=Response()):
+            with self.assertRaisesRegex(ValueError, '模型响应接收超时'):
                 stream_reply(Config(api_key='test'), [('user', 'hi', None)], values.append, threading.Event())
         self.assertEqual(values, ['partial'])
 

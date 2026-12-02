@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     with patch('talkapp.voice_chat.record_until_silence', side_effect=recorder), \
          patch('talkapp.voice_chat.transcribe', return_value='你好，今天过得如何？'), \
-         patch('talkapp.ui.stream_reply', side_effect=reply):
+         patch('talkapp.chat_reply.stream_reply', side_effect=reply):
         Clock.schedule_once(begin, .4)
         app.run()
     assert completed[0]

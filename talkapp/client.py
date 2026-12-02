@@ -1,5 +1,6 @@
 """OpenAI-compatible SSE client; retains fitness's MiMo authentication support."""
 import base64
+from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
 import ssl
@@ -115,10 +116,12 @@ def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False,
     request = urllib.request.Request(base, data=json.dumps(body).encode(), headers=headers)
     text = ""
     finished = False
+    received_response = False
     usage = {}
     tool_calls = {}
     try:
         with urllib.request.urlopen(request, timeout=60, context=ssl.create_default_context(cafile=certifi.where())) as response:
+            received_response = True
             if "text/event-stream" not in response.headers.get("Content-Type", ""):
                 payload = json.load(response)
                 usage = payload.get('usage') or {}
@@ -171,8 +174,16 @@ def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False,
         hints = {401: "密钥无效", 403: "无访问权限", 404: "接口地址或模型不存在",
                  429: "额度不足或请求过于频繁", 400: "请求不被支持，请确认模型支持图片及当前接口"}
         raise ValueError(f"API {exc.code}：{hints.get(exc.code, '服务暂不可用')}") from None
-    except urllib.error.URLError:
+    except (TimeoutError, urllib.error.URLError) as exc:
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
+            if received_response:
+                raise ValueError('模型响应接收超时，已保留收到的内容') from None
+            raise ValueError('等待模型接口响应超时，请稍后重试') from None
         raise ValueError("网络连接失败，请检查网络及 API 地址") from None
+    except (IncompleteRead, RemoteDisconnected, ConnectionResetError, ssl.SSLEOFError):
+        if received_response:
+            raise ValueError('模型响应连接提前结束，已保留收到的内容，可重试') from None
+        raise ValueError('模型接口在响应前断开连接，请稍后重试') from None
     finally:
         if on_usage:
             from .context import estimate

@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+
 def fake_reply(config, rows, on_delta, cancel, **kwargs):
     from talkapp import diagram
     from talkapp.photo_annotations import MARKER
@@ -194,15 +195,13 @@ with tempfile.TemporaryDirectory() as folder:
                 assert view.history.path(view.chat_id)[-1]['state'] == 'cancelled'
                 assert view.history.path(view.chat_id)[-1]['text']
                 view.new_chat()
-                view.config.context_tokens = 8000
-                for i in range(8):
+                view.config.context_tokens = 16000
+                for i in range(16):
                     view.history.append(view.chat_id, 'user', '之前的讨论' * 180)
                     view.history.append(view.chat_id, 'assistant', '回答' * 180)
-                view.input.text = '继续'
+                view.input.text = '压缩上下文'
                 view.send()
             elif stage[0] == 6:
-                if view.busy:
-                    return
                 path = view.history.path(view.chat_id)
                 assert path[-1]['state'] == 'complete', path[-1]['error']
                 assert view.history.summary(view.chat_id, path)
@@ -322,7 +321,7 @@ with tempfile.TemporaryDirectory() as folder:
             app.stop()
             raise
 
-    with patch('talkapp.ui.stream_reply', side_effect=fake_reply):
+    with patch('talkapp.chat_reply.stream_reply', side_effect=fake_reply):
         Clock.schedule_interval(step, .18)
         Clock.schedule_once(lambda _: app.stop(), 15)
         try:
@@ -331,4 +330,4 @@ with tempfile.TemporaryDirectory() as folder:
             if hasattr(app, 'chat') and not app.chat.closed:
                 app.chat.shutdown()
     if errors or stage[0] < 9:
-        raise SystemExit('Chat flow did not complete')
+        raise SystemExit(f'Chat flow did not complete (stage {stage[0]})')

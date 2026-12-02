@@ -67,7 +67,7 @@ def outgoing(db, after, *, opencode=False):
 def _outgoing(db, after, chat=None, *, opencode=False):
     rows = db.execute('''SELECT i.seq,i.uuid,k.uuid AS chat,p.uuid AS parent,c.title,
         m.role,m.text,m.image,m.state,m.model,m.provider,m.error,m.created,q.state AS opencode_state,
-        e.message_id AS execution_id
+        e.message_id AS execution_id,m.diagram_source
         FROM lan_messages i JOIN messages m ON m.id=i.local_id JOIN chats c ON c.id=m.chat_id
         JOIN lan_chats k ON k.local_id=c.id LEFT JOIN lan_messages p ON p.local_id=m.parent_id
         LEFT JOIN lan_opencode q ON q.message_id=m.id
@@ -78,6 +78,8 @@ def _outgoing(db, after, chat=None, *, opencode=False):
     result, size = [], 0
     for row in rows:
         event = dict(row)
+        if event['diagram_source'] is None:
+            del event['diagram_source']
         execution = event.pop('execution_id') is not None
         if event.pop('opencode_state') == 'outgoing' and opencode:
             event['opencode_request'] = True
@@ -133,8 +135,11 @@ def _insert(db, event, *, restoring=False, opencode=False, execution=False):
         chat_id = db.execute('INSERT INTO chats(title,project_id) VALUES (?,?)', (values[-1][:120], project)).lastrowid
         db.execute('INSERT INTO lan_chats VALUES (?,?)', (cid, chat_id))
     role, text, state, model, provider, error, created, _ = values
-    message_id = db.execute('''INSERT INTO messages(chat_id,parent_id,role,text,image,state,model,provider,error,created)
-        VALUES (?,?,?,?,?,?,?,?,?,?)''', (chat_id, parent_id, role, text, image, state, model, provider, error, created)).lastrowid
+    source = event.get('diagram_source')
+    if role != 'assistant' or not isinstance(source, str) or len(source) > 18000:
+        source = None
+    message_id = db.execute('''INSERT INTO messages(chat_id,parent_id,role,text,image,state,model,provider,error,created,diagram_source)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)''', (chat_id, parent_id, role, text, image, state, model, provider, error, created, source)).lastrowid
     if opencode and not restoring and event.get('opencode_request') is True and role == 'user' and state == 'complete' and image is None:
         from .lan_opencode import valid_prompt
         if valid_prompt(text):

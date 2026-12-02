@@ -13,7 +13,7 @@ from .storage import data_dir
 
 
 def open_harness(view):
-    from .ui import button, label
+    from .widgets import button, label
 
     root = data_dir() / 'harness-phone'
     root.mkdir(exist_ok=True)

@@ -165,14 +165,17 @@ class LanPairingTests(unittest.TestCase):
                 from talkapp.client import image_data
                 photo = Path(mobile) / 'sample.png'
                 Image.new('RGB', (10, 10), 'blue').save(photo)
-                phone.checkpoint(reply, '手机新回答', 'complete', image=image_data(photo))
+                source = '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="blue"/></svg>'
+                phone.checkpoint(reply, '手机新回答', 'complete', image=image_data(photo), diagram_source=source)
                 for _ in range(3):
                     lan.sync(mobile)
                 for db in (pc, phone):
-                    rows = db.db.execute('SELECT text,image FROM messages WHERE chat_id NOT IN (SELECT id FROM chats WHERE temporary=1)').fetchall()
+                    rows = db.db.execute('SELECT text,image,diagram_source FROM messages WHERE chat_id NOT IN (SELECT id FROM chats WHERE temporary=1)').fetchall()
                     self.assertEqual(len(rows), 6)
                     self.assertIn('电脑回答', [row[0] for row in rows])
-                    self.assertIn('data:image/jpeg;base64,', next(row[1] for row in rows if row[0] == '手机新回答'))
+                    drawing = next(row for row in rows if row[0] == '手机新回答')
+                    self.assertIn('data:image/jpeg;base64,', drawing[1])
+                    self.assertEqual(drawing[2], source)
                 self.assertEqual(phone.messages(cid)[-1][1], '手机新回答')
                 self.assertEqual(pc.messages(pc_chat)[-1][1], '电脑回答')
                 host.forget()

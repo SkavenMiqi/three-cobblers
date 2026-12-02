@@ -1,12 +1,117 @@
 import json
 import unittest
 from talkapp.storage import Config, History
-from talkapp.context import compaction_slice, context_rows, fit_chat_context, fit_tool_round, interactive_config, limit_recent, plan_context, request_budget, stable_chat_window, window_compaction, without_old_images
+from talkapp.context import compaction_slice, context_prompt, context_rows, estimate, fit_chat_context, fit_tool_round, interactive_config, limit_recent, node_cost, plan_context, project_summary_context, recent_chat_turns, request_budget, stable_chat_window, window_compaction, without_old_images
 from talkapp.app_tools import INSTRUCTIONS, TOOLS, execute
 from talkapp.client import messages_for_api
+from talkapp.progress import is_continuation, request_context
 
 
 class ContextLimitTests(unittest.TestCase):
+    def test_request_drops_only_redundant_summarized_turns(self):
+        nodes = [dict(id=n, role='user' if n % 2 else 'assistant') for n in range(1, 10)]
+        self.assertEqual(recent_chat_turns(nodes, {'through_id': 4}), nodes[4:])
+        self.assertEqual(recent_chat_turns(nodes, {'through_id': 2}), nodes[2:])
+        self.assertEqual(recent_chat_turns(nodes, {'through_id': 1}), nodes)
+        self.assertEqual(recent_chat_turns(nodes, {'through_id': 8}), nodes[4:])
+        self.assertEqual(recent_chat_turns(nodes, None), nodes)
+
+    def test_new_step_request_includes_overlapping_completed_detail_and_saved_summaries(self):
+        history = History(':memory:')
+        try:
+            chat = history.create()
+            root = history.append(chat, 'user', '学习电子')
+            previous = history.append(chat, 'assistant', '已确认限流电路接法', parent=root)
+            history.save_summary(chat, previous, '当前分支已量过 LED 正向电压', 'test')
+            sibling = history.create()
+            history.move_chat(sibling, history.project(chat)['id'])
+            sibling_root = history.append(sibling, 'user', '对比电阻')
+            sibling_reply = history.append(sibling, 'assistant', '已讨论额定功率', parent=sibling_root)
+            history.save_summary(sibling, sibling_reply, '同项目已讨论电阻额定功率', 'test')
+            unrelated = history.create()
+            other_root = history.append(unrelated, 'user', '练习吉他')
+            history.save_summary(unrelated, other_root, '其他项目不得混入', 'test')
+
+            question = '下一步'
+            leaf = history.append(chat, 'user', question, parent=previous)
+            steps = [dict(id=n, title=f'步骤 {n}', detail='', done=n < 29, active=n == 29) for n in range(1, 36)]
+            steps[26].update(title='LED 限流电路', detail='用 750 Ω 验证 LED 限流电路')
+            steps[28].update(title='LED 电源变化', detail='沿用 LED 限流电路，比较不同电源电压')
+            path = history.path(chat, leaf)
+            config = interactive_config(Config())
+            progress = request_context('学电子', steps, [], user_text=question)
+            summary = context_prompt(Config(system_prompt=''), history.summary(chat, path)['text'])
+            related = project_summary_context(history.project_summaries(chat))
+            prompt, recent = fit_chat_context(path, config, '基础指令', priority=(progress, summary, related))
+            wire = fit_tool_round(config, messages_for_api(context_rows(recent), prompt + INSTRUCTIONS, prepared=True), TOOLS)
+            self.assertIn('用 750 Ω 验证 LED 限流电路', wire[0]['content'])
+            self.assertIn('"number": 27', wire[0]['content'])
+            self.assertIn('"done": true', wire[0]['content'])
+            self.assertIn('比较不同电源电压', wire[0]['content'])
+            self.assertIn('"next":', wire[0]['content'])
+            self.assertNotIn('"steps_in_order"', wire[0]['content'])
+            self.assertEqual(history.project_summaries(chat, query='吉他'), [])
+            self.assertEqual(len(history.project_summaries(chat, query='电阻额定功率')), 1)
+            self.assertIn('当前分支已量过', wire[0]['content'])
+            self.assertIn('同项目已讨论', wire[0]['content'])
+            self.assertNotIn('其他项目不得混入', wire[0]['content'])
+            self.assertEqual(wire[-1]['content'], question)
+            compact = request_context('学电子', steps, [], user_text=question, compact=True)
+            prompt, _ = fit_chat_context(path, config, '基础指令', priority=(('旧' * 9000, compact), summary))
+            self.assertIn('用 750 Ω 验证 LED 限流电路', prompt)
+            self.assertIn('当前分支已量过', prompt)
+        finally:
+            history.close()
+
+    def test_next_step_request_keeps_branch_progress_ahead_of_old_background(self):
+        history = History(':memory:')
+        try:
+            chat = history.create()
+            root = history.append(chat, 'user', '学 LED 电路')
+            confirmed = history.append(chat, 'assistant', '限流电阻已验证', parent=root)
+            alternate = history.append(chat, 'assistant', '另一分支做法', parent=root)
+            history.save_progress_note(chat, confirmed, '测量', '用 750 Ω 实测验证')
+            history.save_progress_note(chat, alternate, '测量', '另一分支结果')
+            question = '明白，下一步'
+            leaf = history.append(chat, 'user', question, parent=confirmed)
+            history.merge_steps(chat, root, [{'title': f'待办 {i}', 'detail': ''} for i in range(15)]
+                                + [{'title': '确认限流电阻', 'detail': ''}])
+            steps = history.steps(chat)
+            history.step_state(steps[-1]['id'], done=True)
+            steps = history.steps(chat)
+            self.assertNotIn('确认限流电阻', [step['title'] for step in sorted(steps, key=lambda s: (not s['active'], s['done']))[:12]])
+            self.assertEqual(history.progress_notes(chat, question, leaf=leaf), [])
+            continuing = is_continuation(question)
+            self.assertTrue(continuing)
+            self.assertTrue(is_continuation('这个我会，下一步'))
+            self.assertTrue(is_continuation('这个之前才学了，下一步'))
+            self.assertFalse(is_continuation('继续解释为什么限流'))
+            notes = history.progress_notes(chat, question, leaf=leaf, recent=continuing)
+            progress = request_context('学习 LED', steps, notes, continuing=continuing)
+            config = interactive_config(Config(context_tokens=16000, max_output_tokens=2048))
+            overhead = INSTRUCTIONS + json.dumps(TOOLS, ensure_ascii=False)
+            last = history.path(chat, leaf)
+            intervening = [{'role': 'user', 'text': '机器状态'}, {'role': 'assistant', 'text': '稳定'}]
+            tail = last[:-1] + intervening + last[-1:]
+            available = ((config.context_tokens - config.max_output_tokens) / 1.1
+                         - estimate('基础指令' + overhead) - 512)
+            older = {'role': 'user', 'text': '旧问题'}
+            remaining = available - sum(node_cost(node) + 16 for node in [older, *tail])
+            nodes = [older, {'role': 'assistant', 'text': '旧' * (int(remaining) // 2 - 30)}, *tail]
+            _, baseline = fit_chat_context(nodes, config, '基础指令', overhead=overhead)
+            prompt, recent = fit_chat_context(nodes, config, '基础指令', ('过时记录' * 1800,),
+                                              overhead=overhead, preserve_window=True, priority=progress)
+            wire = fit_tool_round(config, messages_for_api(context_rows(recent), prompt + INSTRUCTIONS, prepared=True), TOOLS)
+            self.assertLess(len(recent), len(baseline))
+            self.assertEqual(wire[-1]['content'], question)
+            self.assertIn('限流电阻已验证', [msg['content'] for msg in wire])
+            self.assertIn('确认限流电阻', wire[0]['content'])
+            self.assertIn('750 Ω', wire[0]['content'])
+            self.assertNotIn('另一分支结果', wire[0]['content'])
+            self.assertNotIn('过时记录', wire[0]['content'])
+        finally:
+            history.close()
+
     def test_text_window_moves_in_batches_and_summary_waits_for_next_boundary(self):
         config = interactive_config(Config(max_output_tokens=2048))
         history = []

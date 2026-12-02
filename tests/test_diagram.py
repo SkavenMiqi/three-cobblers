@@ -10,6 +10,23 @@ from talkapp.photo_annotations import MARKER as PHOTO_MARKER, split_reply, split
 
 
 class DiagramTests(unittest.TestCase):
+    def test_recovers_unmarked_circuit_after_explanation(self):
+        payload = ('{"components":[{"type":"power","at":[-8,3],"label":"5 V"},'
+                   '{"type":"resistor","at":[-3,3],"to":[1,3],"label":"750 Ω"},'
+                   '{"type":"led","at":[4,3],"to":[7,3],"label":"LED"},'
+                   '{"type":"ground","at":[9,3]},'
+                   '{"type":"wire","at":[-8,3],"to":[-3,3]},'
+                   '{"type":"wire","at":[1,3],"to":[4,3]},'
+                   '{"type":"wire","at":[7,3],"to":[9,3]}]}')
+        reply = '万用表并联测量 LED 两端电压。\n\n' + payload
+        self.assertEqual(diagram.recover_unmarked(reply, '明白，下一步'),
+                         ('万用表并联测量 LED 两端电压。', diagram.render(payload)))
+        for text, request in ((reply, '给我看电路图的 JSON 源码'),
+                              (f'示例\n```json\n{payload}\n```', '下一步'),
+                              ('说明\n{"components":[]}', '下一步'),
+                              ('说明\n{"status":"ok"}', '下一步')):
+            self.assertEqual(diagram.recover_unmarked(text, request), (text, None))
+
     def test_request_and_hidden_payload(self):
         self.assertIsNotNone(diagram.REQUEST.search('画个接线示意图'))
         self.assertIsNotNone(diagram.REQUEST.search('画一张面包板接线图给我'))

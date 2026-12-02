@@ -15,6 +15,8 @@ from . import vector_image
 MARKER = '<<<LOCAL_DIAGRAM>>>'
 REQUEST = re.compile(r'(?:画|绘制|生成|做|出|给我|来|要|想看)[^。！？\n]{0,24}(?:流程图|结构图|框图|示意图|接线图|连接图|电路图|拓扑图|插图|图表)|(?:^|[。！？！，,\s])(?:请|帮我|给我)?画(?:[一1]?[张幅个](?:[^。！？\n]+)?|图|一下|给我看)|^(?:流程图|结构图|框图|接线图|电路图|示意图|图呢)[吧。！!？?]*$')
 FENCED = re.compile(r'```(?:json|svg|xml)?[ \t]*\r?\n(.*?)\r?\n```', re.IGNORECASE | re.DOTALL)
+UNMARKED_START = re.compile(r'^[ \t]*(?=\{\s*"(?:components|nodes|title|links)"\s*:|<svg(?=\s|>))', re.MULTILINE)
+SOURCE_REQUEST = re.compile(r'源码|源代码|代码|\b(?:json|svg|xml)\b', re.IGNORECASE)
 INVALID_FORMAT = '绘图数据格式不符合要求'
 INSTRUCTIONS = '''
 可以在聊天内本地绘图。用户要看图、说看不到符号、或正在讲解符号/空间关系且图比文字更清楚时（包括承接前文的「好」「下一步」），直接配图，不要用字符拼图代替。一般文字问答无需画图。
@@ -71,6 +73,40 @@ def _label(value, size):
 def render(payload):
     """Render a static SVG, a circuit, or a legacy block diagram as a JPEG data URL."""
     return render_result(payload)[0]
+
+
+def recover_unmarked(text, user_text):
+    """Render a valid bare drawing at the end of a reply that omitted its marker."""
+    parsed = unmarked_drawing(text, user_text)
+    if parsed:
+        explanation, source = parsed
+        image = render(source)
+        if image:
+            return explanation, image
+    return text, None
+
+
+def unmarked_drawing(text, user_text):
+    """Find a bare drawing without rasterizing it or consuming a code example."""
+    if SOURCE_REQUEST.search(user_text):
+        return None
+    reply = text.rstrip()
+    for start in UNMARKED_START.finditer(reply, max(0, len(reply) - 18000)):
+        prefix = reply[:start.start()]
+        if len(re.findall(r'^\s*```', prefix, re.MULTILINE)) % 2:
+            continue
+        source = reply[start.end():]
+        if source.startswith('<'):
+            if source.endswith('</svg>'):
+                return prefix.rstrip(), source
+        else:
+            try:
+                spec = json.loads(source) if len(source) <= 6500 else None
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(spec, dict) and ('components' in spec or {'nodes', 'links'} <= spec.keys()):
+                return prefix.rstrip(), source
+    return None
 
 
 def render_result(payload):

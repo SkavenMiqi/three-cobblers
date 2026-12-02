@@ -21,7 +21,7 @@ def request_camera(ready, denied):
 
 
 def scan_qr(prefix, found, failed):
-    from .ui import button, label
+    from .widgets import button, label
 
     def open_preview():
         from kivy.uix.camera import Camera

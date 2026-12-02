@@ -17,19 +17,26 @@ def scope(replica, chat_id):
 
 
 def snapshot(path):
-    """Bound the latest branch text, without importing attachment contents."""
+    """Bound the latest branch text and visible reply errors, without attachments."""
     rows, budget = [], 5600
     for node in reversed(path):
         if node['role'] not in ('user', 'assistant') or node.get('state') == 'generating':
             continue
-        text = node['text'].strip()
-        if not text:
-            continue
-        encoded = text.encode('utf-8')
         if budget <= 0 or len(rows) >= 20:
             break
-        if len(encoded) > min(1600, budget):
-            text = encoded[:min(1600, budget)].decode('utf-8', 'ignore')
+        limit = min(1600, budget)
+        error = (node.get('error') or '').strip() if node['role'] == 'assistant' else ''
+        suffix = ''
+        if error:
+            suffix = ('【TalkApp 报错】' + error).encode('utf-8')[:min(480, limit)].decode('utf-8', 'ignore')
+        text = node['text'].strip()
+        separator = '\n\n' if text and suffix else ''
+        available = max(0, limit - len((separator + suffix).encode('utf-8')))
+        text = text.encode('utf-8')[:available].decode('utf-8', 'ignore').rstrip()
+        if suffix:
+            text = text + (separator if text else '') + suffix
+        if not text:
+            continue
         rows.append([node['role'], text])
         budget -= len(text.encode('utf-8'))
     return list(reversed(rows))
