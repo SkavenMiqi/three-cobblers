@@ -29,7 +29,13 @@ class TalkApp(App):
         from utils.skin import load_skin
         load_skin()
         from talkapp.ui import ChatView
+        from talkapp.vector_image import prepare_renderer
         from topbar import TopBar
+        try:
+            prepare_renderer()
+        except ImportError:
+            from kivy.logger import Logger
+            Logger.exception('Drawing: Could not initialize AndroidSVG')
         Window.clearcolor = (.020, .022, .024, 1)
         Window.softinput_mode = 'below_target'
         root = FloatLayout()

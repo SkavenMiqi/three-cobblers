@@ -1124,7 +1124,32 @@ class ChatView(BoxLayout):
             config = replace(config, model=config.auxiliary_model, input_price=0, output_price=0)
         return stream_reply(config, rows, delta, cancel, task=task, on_usage=self.store_usage, **kwargs)
 
-    def tool_chat(self, config, rows, delta, cancel, prompt, cid, reply_id, *, image_marker=None, engineer=None,
+    def render_chat_diagram(self, config, rows, text, payload, cancel):
+        image, error = diagram.render_result(payload)
+        if image or (payload and error != diagram.INVALID_FORMAT) or cancel.is_set():
+            return image, error
+
+        # Retry only the drawing. Keep the original answer and do not offer tools.
+        prompt = (diagram.INSTRUCTIONS + '\n上一次绘图数据缺失或无法解析。根据本轮用户请求及答复补出图片，'
+                  '只返回一份完整的 JSON 或 SVG，不要解释或复述答复。')
+        messages = messages_for_api(rows, prompt, prepared=True)
+        if text.strip():
+            messages.append({'role': 'assistant', 'content': text})
+        messages.append({'role': 'user', 'content': '为刚才的回答输出绘图数据。'})
+        try:
+            wire = fit_tool_round(interactive_config(config), messages, None)
+            if cancel.is_set():
+                return image, error
+            self.notice('正在修正绘图…')
+            reply = self.model_call(config, rows, lambda _: None, cancel, prepared=True, api_messages=wire)
+        except (ValueError, OSError):
+            return image, error
+        if cancel.is_set():
+            return image, error
+        _, repaired, marker = photo_annotations.split_visual_reply(reply, (diagram.MARKER,))
+        return diagram.render_result(repaired if marker else reply)
+
+    def tool_chat(self, config, rows, delta, cancel, prompt, cid, reply_id, *, image_markers=(), engineer=None,
                   reading=None, sources=(), urls=(), background='', harness=None, observed=None):
         import json
         import subprocess
@@ -1146,10 +1171,10 @@ class ChatView(BoxLayout):
         web_sources = list(sources)
         for turn in range(6):
             if cancel.is_set():
-                return ''.join(outputs), ''
+                return ''.join(outputs), '', None
             calls = []
             def on_delta(value):
-                visible = photo_annotations.split_reply(value, streaming=True, marker=image_marker)[0] if image_marker else value
+                visible = photo_annotations.split_visual_reply(value, image_markers, streaming=True)[0]
                 delta(''.join(outputs) + visible)
             tools = [*TOOLS, engineering_assistant.TOOL] if engineer and not forwarded and turn < 5 else TOOLS if turn < 5 else None
             if tools is not None and harness and not harness_sent:
@@ -1161,14 +1186,14 @@ class ChatView(BoxLayout):
             text = self.model_call(config, rows, on_delta, cancel,
                 prepared=True, api_messages=wire, tools=tools,
                 on_tools=calls.extend)
-            text, marks = photo_annotations.split_reply(text, marker=image_marker) if image_marker else (text, '')
+            text, marks, marker = photo_annotations.split_visual_reply(text, image_markers)
             outputs.append(text)
             if not calls:
-                return ''.join(outputs), marks
+                return ''.join(outputs), marks, marker
             messages.append({'role': 'assistant', 'content': text or None, 'tool_calls': calls})
             for call in calls:
                 if cancel.is_set():
-                    return ''.join(outputs), ''
+                    return ''.join(outputs), '', None
                 if call.get('function', {}).get('name') in (harness_collaboration.NAME, harness_collaboration.STATUS_NAME):
                     result = {'error': 'Harness 未绑定，或本轮已派单'}
                     if harness and not harness_sent:
@@ -1182,7 +1207,7 @@ class ChatView(BoxLayout):
                                 permission = result.pop('permission')
                                 Clock.schedule_once(lambda _, p=permission: self.harness_permissions.__setitem__(cid, (reply_id, harness, p)))
                                 delta(''.join(outputs) + '\n\nHarness 等待授权（仅本次）：\n' + permission['description'] + '\n请回复「好」或「拒绝」。\n')
-                                return ''.join(outputs) + '\n\nHarness 等待授权（仅本次）：\n' + permission['description'] + '\n请回复「好」或「拒绝」。', ''
+                                return ''.join(outputs) + '\n\nHarness 等待授权（仅本次）：\n' + permission['description'] + '\n请回复「好」或「拒绝」。', '', None
                         except (ValueError, TypeError):
                             result = {'error': '工程任务参数无效'}
                     messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
@@ -1255,7 +1280,7 @@ class ChatView(BoxLayout):
                 self.dispatch_tool(cid, reply_id, call, finished, result, cancel)
                 while not finished.wait(.1):
                     if self.closed or cancel.is_set():
-                        return ''.join(outputs), ''
+                        return ''.join(outputs), '', None
                 messages.append({'role': 'tool', 'tool_call_id': call['id'],
                                  'content': json.dumps(result, ensure_ascii=False, separators=(',', ':'))})
         raise ValueError('软件操作轮次过多，请分次提出要求')
@@ -2470,10 +2495,10 @@ class ChatView(BoxLayout):
         path = self.history.path(self.chat_id, user_id)
         from .engineering_assistant import requested_target
         user_text = path[-1]['text']
-        draw_diagram = bool(diagram.REQUEST.search(path[-1]['text'].strip()))
+        draw_diagram = bool(diagram.REQUEST.search(user_text.strip()))
         path, reused_photo = photo_annotations.reuse_previous_photo(path)
         photos = image_list(path[-1]['image'])
-        image_marker = diagram.MARKER if draw_diagram else photo_annotations.MARKER if photos else None
+        image_markers = (diagram.MARKER, photo_annotations.MARKER) if photos else (diagram.MARKER,)
         # Marked copies are display-only: never resend them as model inputs.
         for node in path:
             if node['role'] == 'assistant':
@@ -2503,7 +2528,7 @@ class ChatView(BoxLayout):
         library = [] if temporary else self.history.library(self.chat_id)
         cid, config, cancel, reply_id = self.chat_id, replace(self.config), self.cancel, self.reply_id
         length_instruction = output_instruction(self.history.output_mode(cid))
-        stable_system_prompt = config.system_prompt + length_instruction
+        stable_system_prompt = config.system_prompt + length_instruction + diagram.INSTRUCTIONS
         import json
         progress_context = '\n当前应用目标与步骤快照（以get_progress工具结果为准）：\n' + json.dumps(
             {'goal': (self.history.goal(cid) or '')[:600],
@@ -2594,10 +2619,10 @@ class ChatView(BoxLayout):
                                      *([harness_collaboration.TOOL, harness_collaboration.STATUS_TOOL] if harness else []),
                                      *([web_tools.TOOL, web_tools.READ_TOOL] if ai_web else [])], ensure_ascii=False)
                 overhead = INSTRUCTIONS + schema
-                base_prompt = config.system_prompt + length_instruction
+                base_prompt = config.system_prompt + length_instruction + diagram.INSTRUCTIONS
                 if draw_diagram:
-                    base_prompt += diagram.INSTRUCTIONS
-                elif photos:
+                    base_prompt += '\n用户本轮明确要求画图，资料足够时请直接配图。'
+                if photos:
                     base_prompt += photo_annotations.INSTRUCTIONS
                     if reused_photo:
                         base_prompt += '\n当前附图就是用户刚要求标注的上一组照片；若能定位，请务必输出标注段。'
@@ -2686,25 +2711,28 @@ class ChatView(BoxLayout):
                         '单次请求预算tokens': interactive_config(config).context_tokens,
                         '历史整理预算tokens': config.context_tokens})
                     self.notice('正在生成 / ' + config.model)
-                    latest[0], marks = self.tool_chat(wire_config, context_rows(recent), delta, cancel, base_prompt, cid, reply_id,
-                                                      image_marker=image_marker, engineer=engineer, reading=reading if ai_web else None, sources=sources,
+                    rows = context_rows(recent)
+                    latest[0], marks, marker = self.tool_chat(wire_config, rows, delta, cancel, base_prompt, cid, reply_id,
+                                                      image_markers=image_markers, engineer=engineer, reading=reading if ai_web else None, sources=sources,
                                                        urls=[url.rstrip('。，,；;') for url in urls], background=prompt[len(base_prompt):],
                                                        harness=harness, observed=observed)
-                    if marks and not cancel.is_set():
-                        try:
-                            if draw_diagram:
-                                annotated = diagram.render(marks)
-                                if annotated and not latest[0].strip():
-                                    latest[0] = '本地绘制的示意图（点击放大）'
-                            elif latest[0].strip():
+                    if not cancel.is_set():
+                        if marker == diagram.MARKER or (draw_diagram and marker is None):
+                            annotated, drawing_error = self.render_chat_diagram(wire_config, rows, latest[0], marks, cancel)
+                            if cancel.is_set():
+                                annotated = None
+                            elif drawing_error:
+                                latest[0] = (latest[0].strip() + '\n\n（本次未生成示意图：' + drawing_error + '。）').lstrip()
+                            elif not latest[0].strip():
+                                latest[0] = '本地绘制的示意图（点击放大）'
+                        elif marks and latest[0].strip():
+                            try:
                                 result = photo_annotations.annotated_photo(marks, photos, reused=reused_photo)
                                 if result and not cancel.is_set():
                                     annotated, legend = result
                                     latest[0] += '\n\n' + legend
-                        except (ValueError, OSError):
-                            pass  # A failed drawing must not fail the text answer.
-                    if draw_diagram and not annotated and not cancel.is_set() and latest[0].strip():
-                        latest[0] += '\n\n（本次未生成示意图。）'
+                            except (ValueError, OSError):
+                                pass  # A failed annotation must not fail the text answer.
                 error = "" if latest[0] or cancel.is_set() else "模型没有返回文字，请确认模型与接口兼容"
             except Exception as exc:
                 error = str(exc) if isinstance(exc, ValueError) else "请求失败或超时，请检查配置后重试"

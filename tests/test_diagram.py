@@ -6,7 +6,7 @@ import unittest
 from PIL import Image
 
 from talkapp import diagram
-from talkapp.photo_annotations import split_reply
+from talkapp.photo_annotations import MARKER as PHOTO_MARKER, split_reply, split_visual_reply
 
 
 class DiagramTests(unittest.TestCase):
@@ -14,6 +14,8 @@ class DiagramTests(unittest.TestCase):
         self.assertIsNotNone(diagram.REQUEST.search('画个接线示意图'))
         self.assertIsNotNone(diagram.REQUEST.search('画一张面包板接线图给我'))
         self.assertIsNone(diagram.REQUEST.search('这个电阻怎么接？'))
+        self.assertIsNotNone(diagram.REQUEST.search('有了！画张笑脸鼓励一下'))
+        self.assertIsNotNone(diagram.REQUEST.search('画一张吧'))
         self.assertEqual(split_reply('说明\n<<<LOCAL_', streaming=True, marker=diagram.MARKER), ('说明', ''))
         self.assertEqual(split_reply('说明\n' + diagram.MARKER + '\n{}', marker=diagram.MARKER), ('说明', '{}'))
 
@@ -29,3 +31,50 @@ class DiagramTests(unittest.TestCase):
         self.assertIsNone(diagram.render(json.dumps(spec)))
         self.assertIsNone(diagram.render('{'))
         self.assertIsNone(diagram.render('x' * 7000))
+
+    def test_reply_can_choose_drawing_or_photo(self):
+        markers = (diagram.MARKER, PHOTO_MARKER)
+        self.assertEqual(split_visual_reply('说明', markers), ('说明', '', None))
+        self.assertEqual(split_visual_reply('说明\n<<<LOCAL_', markers, streaming=True)[0], '说明')
+        self.assertEqual(split_visual_reply(f'说明\n{PHOTO_MARKER}\n{{}}', markers), ('说明', '{}', PHOTO_MARKER))
+
+    def test_static_illustration(self):
+        svg = ('<svg viewBox="0 0 400 320"><circle cx="280" cy="80" r="28" fill="#ffbe50"/>'
+               '<path d="M 45 230 Q 150 85 350 230" fill="none" stroke="#366b91" stroke-width="8"/>'
+               '<text x="70" y="280" font-size="32">山和太阳</text></svg>')
+        url = diagram.render(svg)
+        with Image.open(io.BytesIO(base64.b64decode(url.split(',', 1)[1]))) as image:
+            self.assertEqual(image.size, (400, 320))
+            self.assertNotEqual(image.getpixel((280, 80)), image.getpixel((10, 10)))
+        self.assertIsNone(diagram.render('<svg viewBox="0 0 400 400"><image href="https://example.com"/></svg>'))
+        self.assertIsNone(diagram.render('<svg viewBox="0 0 400 400"><rect fill="url(#a)"/></svg>'))
+        styled = ('<svg width="640px" height="400"><g transform="translate(20 20) rotate(15)">'
+                  '<circle cx="80" cy="80" r="40" style="fill: gold; stroke: navy; stroke-width: 4px"/>'
+                  '<text x="150" y="80"><tspan>笑脸</tspan></text></g></svg>')
+        self.assertIsNotNone(diagram.render(styled))
+        self.assertIsNone(diagram.render('<svg viewBox="0 0 400 400"><rect style="fill:url(https://example.com)"/></svg>'))
+
+    def test_circuit_with_standard_symbols(self):
+        spec = {'components': [{'type': 'power', 'at': [0, 0], 'label': '5 V'},
+                               {'type': 'resistor', 'at': [0, 0], 'to': [3, 0], 'label': 'R1 & 330 Ω'},
+                               {'type': 'led', 'at': [3, 0], 'to': [6, 0], 'label': 'LED'},
+                               {'type': 'ground', 'at': [6, 0], 'label': 'GND'}]}
+        url = diagram.render(json.dumps(spec, ensure_ascii=False))
+        fenced = '```json\n' + json.dumps(spec, ensure_ascii=False) + '\n```'
+        self.assertEqual(diagram.render(fenced), url)
+        self.assertEqual(diagram.render_result('')[1], '模型没有输出绘图数据')
+        self.assertEqual(diagram.render_result('{')[1], '绘图数据格式不符合要求')
+        with Image.open(io.BytesIO(base64.b64decode(url.split(',', 1)[1]))) as image:
+            self.assertEqual(image.width, 1100)
+            self.assertGreater(len(image.getcolors(1200 ** 2)), 10)
+        spec['components'][2]['to'] = [3, 0]
+        self.assertIsNone(diagram.render(json.dumps(spec)))
+
+    def test_switch_circuit_accepts_diagonal_wire(self):
+        spec = {'components': [{'type': 'power', 'at': [0, 3], 'label': '5 V'},
+                               {'type': 'wire', 'at': [0, 3], 'to': [2, 0]},
+                               {'type': 'switch', 'at': [2, 0], 'to': [5, 0]},
+                               {'type': 'resistor', 'at': [5, 0], 'to': [8, 0]},
+                               {'type': 'led', 'at': [8, 0], 'to': [11, 0]},
+                               {'type': 'ground', 'at': [11, 0]}]}
+        self.assertIsNotNone(diagram.render(json.dumps(spec)))

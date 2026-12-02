@@ -57,6 +57,13 @@ def split_reply(text, *, streaming=False, marker=MARKER):
     return text, ''
 
 
+def split_visual_reply(text, markers, *, streaming=False):
+    """Strip the first visual payload and return its type alongside the text."""
+    splits = [split_reply(text, streaming=streaming, marker=marker) + (marker,) for marker in markers]
+    return min((result for result in splits if result[0] != text),
+               key=lambda result: len(result[0]), default=(text, '', None))
+
+
 def annotated_photo(payload, photos, *, reused=False):
     """Return (JPEG data URL, numbered legend), or nothing for invalid/empty output."""
     if not payload or len(payload) > 4096:

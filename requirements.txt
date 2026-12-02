@@ -11,3 +11,5 @@ python-docx
 cryptography
 pygments
 qrcode==8.2
+schemdraw==0.21
+resvg-py==0.5.0
