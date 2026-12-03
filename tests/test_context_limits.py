@@ -1,5 +1,6 @@
 import json
 import unittest
+from dataclasses import replace
 from talkapp.storage import Config, History
 from talkapp.context import compaction_slice, context_prompt, context_rows, estimate, fit_chat_context, fit_tool_round, interactive_config, limit_recent, node_cost, plan_context, project_summary_context, recent_chat_turns, request_budget, stable_chat_window, window_compaction, without_old_images
 from talkapp.app_tools import INSTRUCTIONS, TOOLS, execute
@@ -178,7 +179,7 @@ class ContextLimitTests(unittest.TestCase):
         config = Config(context_tokens=16000, model_context_limit=16000, max_output_tokens=8000)
         photo = {'role': 'user', 'text': '这张照片里是什么？', 'image': 'data:image/png;base64,AAAA'}
         prompt = '背景' * 1125
-        wire_config = interactive_config(config)
+        wire_config = interactive_config(replace(config, max_output_tokens=512))
         recent = limit_recent([photo], wire_config, prefix=prompt + INSTRUCTIONS + json.dumps(TOOLS, ensure_ascii=False))
         messages = messages_for_api(context_rows(recent), prompt + INSTRUCTIONS, prepared=True)
         wire = fit_tool_round(wire_config, messages, TOOLS)
@@ -200,17 +201,25 @@ class ContextLimitTests(unittest.TestCase):
         self.assertLess(len(wire[-1]['content']), len(messages[-1]['content']))
         request_budget(config, wire)
 
-    def test_large_history_setting_does_not_set_interactive_request_size(self):
+    def test_chat_budget_honors_saved_settings_and_model_window(self):
+        self.assertEqual(interactive_config(Config()).context_tokens, 16000)
+        config = Config(context_tokens=64000, model_context_limit=64000, max_output_tokens=30000)
+        wire = interactive_config(config)
+        self.assertEqual((wire.context_tokens, wire.max_output_tokens), (64000, 30000))
+        photo = {'role': 'user', 'text': '可以从14开始往后做', 'image': ['data:image/png;base64,AAAA'] * 4}
+        prompt = '背景' * 1000
+        overhead = INSTRUCTIONS + json.dumps(TOOLS, ensure_ascii=False)
+        _, recent = fit_chat_context([photo], wire, prompt, overhead=overhead)
+        messages = messages_for_api(context_rows(recent), prompt + INSTRUCTIONS, prepared=True)
+        outgoing = fit_tool_round(wire, messages, TOOLS)
+        self.assertEqual(sum(p['type'] == 'image_url' for p in outgoing[-1]['content']), 4)
+        self.assertEqual(interactive_config(replace(config, model_context_limit=48000)).context_tokens, 48000)
+
+    def test_large_history_compaction_keeps_each_batch_bounded(self):
         config = Config(api_key='test', context_tokens=400000, model_context_limit=400000)
         path = [{'id': i, 'role': 'user' if i % 2 else 'assistant', 'state': 'complete', 'text': '甲' * 4000}
                 for i in range(1, 18)] + [{'id': 18, 'role': 'user', 'text': '继续'}]
         self.assertFalse(plan_context(path, config).compress)
-        wire = interactive_config(config)
-        self.assertEqual(wire.context_tokens, 16000)
-        self.assertEqual(config.context_tokens, 400000)
-        recent = limit_recent(path, wire)
-        self.assertLess(len(recent), len(path))
-        self.assertEqual(recent[-1]['id'], 18)
         batch, _ = compaction_slice(path, config)
         self.assertEqual(len(batch), 1)
 

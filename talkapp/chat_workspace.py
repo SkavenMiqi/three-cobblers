@@ -72,7 +72,7 @@ class WorkspaceMixin:
                     values.remove(value)
                     save()
                     populate()
-                row.add_widget(button('删除', remove, size_hint_x=None, width=dp(52)))
+                row.add_widget(button('删除', remove, tone='danger', size_hint_x=None, width=dp(52)))
                 listing.add_widget(row)
         def save():
             temporary = path.with_suffix('.tmp')
@@ -161,11 +161,15 @@ class WorkspaceMixin:
 
     def context_view(self):
         import json
+        from .context import interactive_config
         body = BoxLayout(orientation='vertical', spacing=dp(6))
         row = self.history.db.execute('SELECT r.report FROM context_reports r JOIN messages m ON m.id=r.reply_id WHERE m.chat_id=? ORDER BY m.id DESC LIMIT 1', (self.chat_id,)).fetchone()
         report = json.loads(row[0]) if row else {'说明': '发送下一条消息后记录上下文组成；token为近似值'}
         text = '\n'.join(f'{key}: {value}' for key, value in report.items())
-        body.add_widget(field(text, readonly=True))
+        effective = interactive_config(self.config)
+        settings = (f'普通聊天预算：{effective.context_tokens:,} tokens\n'
+                    f'常规输出预留：{effective.max_output_tokens:,} tokens（输入放不下时可下调）')
+        body.add_widget(field(settings + '\n\n最近请求\n' + text, readonly=True))
         provider = self.config.api_base_url
         saved = self.history.db.execute('SELECT data FROM model_capabilities WHERE provider=? AND model=?', (provider, self.config.model)).fetchone()
         values = json.loads(saved[0]) if saved else {}
@@ -277,7 +281,7 @@ class WorkspaceMixin:
     def restore_data(self, payload, passphrase):
         if self.lan_host or self.lan_sync_event or self.lan_sync_pending:
             return self.notice('请先停止局域网同步，再恢复备份')
-        if (self.busy or self.backups.lock.locked() or self.digest_inflight
+        if (self.busy or self.backups.lock.locked() or self.digest_inflight or self.history_summary_jobs
                 or self.title_tasks or self.progress_jobs):
             return self.notice('当前有任务运行，请稍后再恢复')
         try:
@@ -614,6 +618,8 @@ class WorkspaceMixin:
         popup.open()
 
     def refresh_summary_label(self):
+        if self.summary_button is None:
+            return  # The always-on summary row was removed; skip the per-render DB reads.
         path = self.history.path(self.chat_id)
         saved = self.history.summary(self.chat_id, path)
         limit = min(self.config.context_tokens, self.config.model_context_limit)
@@ -626,17 +632,15 @@ class WorkspaceMixin:
         text = saved['text'] if saved else '当前分支尚无摘要。接近预算时自动压缩较早内容，完整原文保留。\n\n预算为近似估算，建议低于服务商公布的模型上限。'
         body.add_widget(field(text, readonly=True, multiline=True))
         budget = field(str(self.config.context_tokens), multiline=False, size_hint_y=None, height=dp(44), hint_text='模型上下文预算 tokens')
-        body.add_widget(label('应用上下文预算', size_hint_y=None, height=dp(26)))
+        body.add_widget(label('应用上下文预算（默认 16,000）', size_hint_y=None, height=dp(26)))
         body.add_widget(budget)
         window = field(str(self.config.model_context_limit), multiline=False, size_hint_y=None, height=dp(42), hint_text='模型硬窗口上限')
         output = field(str(self.config.max_output_tokens), multiline=False, size_hint_y=None, height=dp(42), hint_text='输出预留tokens')
-        body.add_widget(label('模型窗口上限 / 输出预留', size_hint_y=None, height=dp(26)))
+        body.add_widget(label('模型窗口上限', size_hint_y=None, height=dp(26)))
         body.add_widget(window)
+        body.add_widget(label('输出预留（与输入共用预算）', size_hint_y=None, height=dp(26)))
         body.add_widget(output)
         popup = Popup(title='当前分支摘要 / 上下文预算', content=body, size_hint=(.94, .8))
-        def use_400k():
-            budget.text = window.text = '400000'
-
         def save_budget():
             try:
                 values = tuple(int(item.text) for item in (budget, window, output))
@@ -659,7 +663,6 @@ class WorkspaceMixin:
             self.refresh_summary_label()
             popup.dismiss()
             self.notice('摘要已清除，下次发送时按当前分支原文自动重建')
-        body.add_widget(button('填入 400K（仅限模型支持时）', use_400k, size_hint_y=None, height=dp(40)))
         body.add_widget(button('保存预算', save_budget, size_hint_y=None, height=dp(40)))
         body.add_widget(button('清除摘要 / 下次自动重建', rebuild, size_hint_y=None, height=dp(40)))
         body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(36)))

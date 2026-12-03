@@ -1,4 +1,4 @@
-# TalkApp 1.0.1 · 三个臭皮匠
+# TalkApp 1.0.2 · 三个臭皮匠
 
 **Three Cobblers · 一个长期助手，按需请其他模型会诊。**
 
@@ -8,7 +8,7 @@
 
 ## 下载与使用
 
-**[下载 Android 1.0.1 安装包](https://github.com/SkavenMiqi/three-cobblers/releases/download/v1.0.1/talkapp-1.0.1-arm64-v8a-debug.apk)** · [发行说明](https://github.com/SkavenMiqi/three-cobblers/releases/tag/v1.0.1) · [基础操作指南](docs/quick-start.md)
+**[下载 Android 1.0.2 安装包](https://github.com/SkavenMiqi/three-cobblers/releases/download/v1.0.2/talkapp-1.0.2-arm64-v8a-debug.apk)** · [发行说明](https://github.com/SkavenMiqi/three-cobblers/releases/tag/v1.0.2) · [基础操作指南](docs/quick-start.md)
 
 - **安装**：支持 Android 8.0 及以上、ARM64。此 APK 为调试签名版，可直接安装。首次安装后使用自己的模型服务商 API Key；APK 不含作者的密钥或聊天记录。
 - **配置模型**：进入「⋮ → 设置与数据 → 模型接口与外观」，填写服务商 API 地址、API Key 和模型 ID，保存后即可聊天。

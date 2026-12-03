@@ -74,6 +74,21 @@ SKIN_KV = """
             texture: fx.ring_texture(spread=8)
             border: (dp(8), dp(8), dp(8), dp(8))
 
+<Popup>:
+    background: ''
+    background_color: theme.PANEL
+    overlay_color: 0, 0, 0, .7
+    title_color: theme.VFD_CYAN
+    title_size: dp(15)
+    separator_color: theme.VFD_CYAN_DIM
+    separator_height: dp(1)
+    canvas.after:
+        Color:
+            rgba: theme.METAL
+        Line:
+            rectangle: (self.x, self.y, self.width, self.height)
+            width: dp(0.8)
+
 <ScrollView>:
     bar_color: theme.VFD_CYAN[0], theme.VFD_CYAN[1], theme.VFD_CYAN[2], 0.45
     bar_width: dp(3) if appearance.enhanced else dp(2)

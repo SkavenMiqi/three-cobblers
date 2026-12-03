@@ -3,12 +3,15 @@ import os
 import json
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+allow_summary = threading.Event()
+summary_started = threading.Event()
 
 
 def fake_reply(config, rows, on_delta, cancel, **kwargs):
@@ -48,6 +51,9 @@ def fake_reply(config, rows, on_delta, cancel, **kwargs):
     if kwargs.get('prompt', '').startswith('为这段'):
         return '测试对话'
     if kwargs.get('prompt', '').startswith('请压缩'):
+        summary_started.set()
+        if not allow_summary.wait(5):
+            raise ValueError('聊天回答被摘要阻塞')
         return '用户正在测试聊天，保留已确认信息。'
     if any('failure' in row[1] for row in rows):
         on_delta('已收到的一部分')
@@ -196,15 +202,19 @@ with tempfile.TemporaryDirectory() as folder:
                 assert view.history.path(view.chat_id)[-1]['text']
                 view.new_chat()
                 view.config.context_tokens = 16000
-                for i in range(16):
+                for i in range(8):
                     view.history.append(view.chat_id, 'user', '之前的讨论' * 180)
                     view.history.append(view.chat_id, 'assistant', '回答' * 180)
-                view.input.text = '压缩上下文'
+                view.input.text = '继续'
                 view.send()
             elif stage[0] == 6:
+                if not summary_started.is_set():
+                    return
                 path = view.history.path(view.chat_id)
                 assert path[-1]['state'] == 'complete', path[-1]['error']
-                assert view.history.summary(view.chat_id, path)
+                allow_summary.set()
+                if not view.history.summary(view.chat_id, path):
+                    return
                 view.new_chat()
                 view.config.context_tokens = 16000
                 view.input.text = '画个接线示意图'

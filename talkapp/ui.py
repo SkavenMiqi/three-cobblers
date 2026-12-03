@@ -16,7 +16,7 @@ from . import theme
 from .legacy_widgets import surface
 from utils import fx
 from utils.appearance import state as appearance
-from .widgets import button, label
+from .widgets import POPUP_FORM, Toast, button, divider, label
 from .chat_harness import HarnessMixin
 from .chat_workspace import WorkspaceMixin
 from .chat_progress import ProgressMixin
@@ -54,12 +54,15 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.pending_image = None
         self.pending_files = []
         self.digest_inflight = set()
+        self.history_summary_jobs = set()
+        self.history_summary_cancel = threading.Event()
         self.title_tasks = 0
         self.progress_jobs = set()
         self.review_cancel = threading.Event()
         self.review_busy = False
         self.android = None
         self.closed = False
+        self.toast = Toast()
         self.voice_session = None
         self.speaker = Speaker(self.speech_notice)
         self.reply_id = None
@@ -106,24 +109,16 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         pairing.color = theme.TEXT_MUTED if self.android else theme.TEXT_SECONDARY
         self.harness_indicator = pairing if self.android else None
         top.add_widget(pairing)
-        menu = button("[font=Symbols]☰[/font]", self.open_history, markup=True, size_hint_x=None, width=dp(40))
+        menu = button("[font=Symbols]☰[/font]", self.open_history, markup=True, size_hint_x=None, width=dp(44))
         menu.font_size = dp(16)
         menu.background_color = (0, 0, 0, 0)
-        menu.color = theme.DANGER
+        menu.color = theme.TEXT_SECONDARY
         top.add_widget(menu)
         top.add_widget(self.icon_button('⋮', self.conversation_menu))
         self.add_widget(top)
-        info = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6), padding=[dp(12), dp(2)])
-        surface(info, theme.DISPLAY_GLASS)
-        fx.surface(info, 'glass', theme.VFD_CYAN, cut=4)
-        self.summary_button = button('上下文 / 摘要', self.show_summary)
-        self.summary_button.font_size = dp(11)
-        info.add_widget(self.summary_button)
-        jump = button('[font=Symbols]↓[/font]', self.jump_bottom, markup=True, size_hint_x=None, width=dp(32))
-        info.add_widget(jump)
-        info.add_widget(button("新对话", self.new_chat, accent=True, size_hint_x=None, width=dp(64)))
-        # Context controls live in the conversation menu instead of a permanent toolbar.
-        shortcuts = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6), padding=[dp(12), dp(4)])
+        # Context budget lives in 工作台 → 设置与数据 → 上下文与能力; no hidden label to refresh.
+        self.summary_button = None
+        shortcuts = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6), padding=[dp(4), dp(2)])
         for caption, prompt in [('聊聊今天', '我想和你聊聊今天发生的事。'),
                                 ('帮我分析', '我有个问题，想请你帮我一起分析。'),
                                 ('学习助手', '我想学习一个新知识，请先问问我想学什么。')]:
@@ -139,17 +134,18 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.add_widget(self.scroll)
         self.attachment = button("", self.preview_files, size_hint_y=None, height=0, opacity=0)
         self.add_widget(self.attachment)
-        self.progress_button = MarqueeButton(text='进度 0/0', size_hint_y=None, height=dp(25),
-                                             font_size=dp(10), color=theme.VFD_CYAN, inset=dp(10))
+        self.progress_button = MarqueeButton(text='进度 0/0', size_hint_y=None, height=dp(32),
+                                             font_size=dp(12) * appearance.font_scale,
+                                             color=theme.VFD_CYAN, inset=dp(12))
         self.progress_button.bind(on_release=lambda *_: self.open_progress())
         self.add_widget(self.progress_button)
         controls = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(6), padding=[dp(10), dp(7)])
         surface(controls, theme.PANEL, theme.METAL_LIGHT, top=True)
         fx.surface(controls, 'panel', theme.VFD_BLUE, cut=4)
-        image_button = button("[font=Symbols]+[/font]", self.attachment_menu, markup=True, size_hint_x=None, width=dp(36))
+        image_button = button("[font=Symbols]+[/font]", self.attachment_menu, markup=True, size_hint_x=None, width=dp(44))
         image_button.background_color, image_button.color = theme.METAL_DARK, theme.VFD_ORANGE
         controls.add_widget(image_button)
-        voice_button = button("[font=Symbols]♪[/font]", lambda: None, markup=True, size_hint_x=None, width=dp(36))
+        voice_button = button("[font=Symbols]♪[/font]", lambda: None, markup=True, size_hint_x=None, width=dp(44))
         voice_button.background_color, voice_button.color = theme.METAL_DARK, theme.VFD_CYAN
         controls.add_widget(voice_button)
         from .hold_voice import HoldVoice
@@ -160,9 +156,9 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.input = TextInput(multiline=True, font_size=dp(14) * appearance.font_scale, foreground_color=theme.TEXT_PRIMARY,
                                background_normal="", background_color=theme.DISPLAY_GLASS,
                                cursor_color=theme.VFD_CYAN, padding=[dp(10), dp(6)],
-                               hint_text="MESSAGE INPUT / 输入消息...", hint_text_color=theme.TEXT_MUTED)
+                               hint_text="输入消息…", hint_text_color=theme.TEXT_MUTED)
         controls.add_widget(self.input)
-        self.send_button = button("[font=Symbols]↑[/font]", self.send, markup=True, size_hint_x=None, width=dp(40))
+        self.send_button = button("[font=Symbols]↑[/font]", self.send, markup=True, size_hint_x=None, width=dp(48))
         self.send_button.background_color, self.send_button.color = theme.VFD_BLUE, (.05, .05, .08, 1)
         controls.add_widget(self.send_button)
         self.add_widget(controls)
@@ -176,11 +172,12 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         if self.closed:
             return
         self.input.font_size = dp(14) * appearance.font_scale
+        self.progress_button.font_size = dp(12) * appearance.font_scale
         self.render()
 
     def font_settings(self):
         body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
-        popup = Popup(title='字体大小', content=body, size_hint=(.9, .6))
+        popup = Popup(title='字体大小', content=body, size_hint=POPUP_FORM)
         preview = label('今天想聊点什么？\n文字大小会立即生效，并在下次打开时保留。')
         preview.bind(size=lambda w, s: setattr(w, 'text_size', (s[0], s[1])))
         body.add_widget(preview)
@@ -195,12 +192,12 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
             choices.append((scale, control))
             body.add_widget(control)
         choose(appearance.font_scale if appearance.font_scale in (.9, 1.0, 1.25, 1.5) else 1.0)
-        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(40)))
+        body.add_widget(button('关闭', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def icon_button(self, glyph, callback, color=None):
         item = button('[font=Symbols]' + glyph + '[/font]', callback, markup=True,
-                      size_hint_x=None, width=dp(32))
+                      size_hint_x=None, width=dp(44))
         item.background_color = (0, 0, 0, 0)
         item.color = color or theme.TEXT_SECONDARY
         return item
@@ -213,14 +210,33 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         scroll = ScrollView(do_scroll_x=False, always_overscroll=False)
         items = BoxLayout(orientation='vertical', spacing=dp(4), size_hint_y=None)
         items.bind(minimum_height=items.setter('height'))
-        for caption, callback in actions:
+        # None entries separate groups. Destructive entries form the last group, in red,
+        # so they are never tapped by habit.
+        actions = list(actions)
+        destructive = [item for item in actions if item is not None and '删除' in item[0]]
+        grouped = [item for item in actions if item is None or '删除' not in item[0]]
+        if destructive:
+            grouped += [None, *destructive]
+        ordered = []
+        for item in grouped:
+            if item is None and (not ordered or ordered[-1] is None):
+                continue
+            ordered.append(item)
+        while ordered and ordered[-1] is None:
+            ordered.pop()
+        for entry in ordered:
+            if entry is None:
+                items.add_widget(divider())
+                continue
+            caption, callback = entry
             def run(fn=callback):
                 popup.dismiss()
                 fn()
-            items.add_widget(button(caption, run, size_hint_y=None, height=dp(40) * appearance.font_scale))
+            items.add_widget(button(caption, run, tone='danger' if '删除' in caption else None,
+                                    size_hint_y=None, height=dp(44) * appearance.font_scale))
         scroll.add_widget(items)
         body.add_widget(scroll)
-        body.add_widget(button('取消', popup.dismiss, size_hint_y=None, height=dp(36)))
+        body.add_widget(button('取消', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
 
         def fit_height(_):
             # Measure the space used by the wrapped title, padding and cancel button.
@@ -260,7 +276,9 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
 
     @mainthread
     def notice(self, text):
-        self.show_status(text)
+        # Transient feedback floats above the input; the top label keeps the model / link state.
+        if not self.closed and text:
+            self.toast.show(text, anchor=self.progress_button)
 
     def show_status(self, text, color=theme.TEXT_MUTED):
         self.status.text = text
@@ -273,7 +291,7 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         if self.voice_session and self.voice_session.active:
             self.voice_session.speaker_status(text)
         else:
-            self.show_status(text)
+            self.notice(text)
 
 
     def shutdown(self):
@@ -294,11 +312,13 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.persist_draft()
         self.draft_event.cancel()
         self.closed = True
+        self.toast.close()
         appearance.unbind(font_scale=self.font_changed)
         if self.voice_session and self.voice_session.active:
             self.voice_session.close()
         self.speaker.close()
         self.cancel.set()
+        self.history_summary_cancel.set()
         self.flush_event.cancel()
         self.bottom_event.cancel()
         self.backup_event.cancel()

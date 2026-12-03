@@ -22,7 +22,8 @@ import re
 from .storage import Config
 from . import theme
 from .legacy_widgets import Bubble, surface
-from .widgets import button, label, field
+from utils.appearance import state as appearance
+from .widgets import POPUP_FORM, POPUP_LARGE, EmptyState, button, field, fit_popup, label, message
 
 
 _diagram_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix='chat-diagram')
@@ -33,6 +34,7 @@ class MessageListMixin:
         box = Bubble("user" if role == "user" else "ai", text)
         for value in image_list(image):
             box.add_widget(self.image_preview(value), index=1)
+            box.wide = True
         content = box.content
         self.messages.add_widget(box)
         self.bottom()
@@ -169,11 +171,12 @@ class MessageListMixin:
         rows = rows[start:end]
         self.visible_message_ids = [row['id'] for row in rows]
         if start:
-            self.messages.add_widget(button('‹ 查看更早消息', lambda: self.message_page(max(0, start - self.MESSAGE_PAGE_SIZE)),
-                                            size_hint_y=None, height=dp(36)))
+            earlier = button('‹ 查看更早消息', lambda: self.message_page(max(0, start - self.MESSAGE_PAGE_SIZE)),
+                             tone='ghost', size_hint_y=None, height=dp(40))
+            earlier.color = theme.VFD_BLUE
+            self.messages.add_widget(earlier)
         if not rows:
-            self.bubble("assistant", "今天想聊点什么？\n\n可以分享日常、提问，或选择一张图片。首次使用请在设置中填写 API。")
-            self.messages.add_widget(self.shortcuts)
+            self.messages.add_widget(EmptyState(self.shortcuts, self.config.is_configured))
         elif self.shortcuts.parent:
             self.shortcuts.parent.remove_widget(self.shortcuts)
         self.reply_label = None
@@ -182,9 +185,9 @@ class MessageListMixin:
             moment = local_time(node['created'])
             day = moment.strftime('%Y-%m-%d') if moment else '时间未知'
             if day != previous_day:
-                marker = label(day, size_hint_y=None, height=dp(25))
+                marker = label(day, size_hint_y=None, height=dp(26))
                 marker.halign = 'center'
-                marker.font_size = dp(10)
+                marker.font_size = dp(11) * appearance.font_scale
                 marker.color = theme.TEXT_MUTED
                 self.messages.add_widget(marker)
                 previous_day = day
@@ -198,7 +201,11 @@ class MessageListMixin:
                 control = button('附件 · ' + ' / '.join(item['name'] for item in files),
                                  lambda values=files: self.view_saved_files(values), size_hint_y=None, height=dp(28))
                 control.font_size = dp(11)
+                control.shorten = True
+                control.bind(size=lambda w, s: setattr(w, 'text_size', (max(1, s[0] - dp(8)), None)))
                 box.add_widget(control)
+                box.wide = True
+                box.fit_width()
             if display is not None:
                 box.remove_widget(content)
                 box.add_widget(display)
@@ -216,8 +223,10 @@ class MessageListMixin:
                 self.follow = False
                 Clock.schedule_once(lambda _, target=box: self.scroll.scroll_to(target, padding=dp(12), animate=False), .2)
         if end < total:
-            self.messages.add_widget(button('查看后续消息 ›', lambda: self.message_page(end),
-                                            size_hint_y=None, height=dp(36)))
+            later = button('查看后续消息 ›', lambda: self.message_page(end),
+                           tone='ghost', size_hint_y=None, height=dp(40))
+            later.color = theme.VFD_BLUE
+            self.messages.add_widget(later)
         self.refresh_summary_label()
         self.refresh_progress()
 
@@ -232,7 +241,7 @@ class MessageListMixin:
         scroll = ScrollView()
         listing = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(6))
         listing.bind(minimum_height=listing.setter('height'))
-        popup = Popup(title='实际执行的软件操作', content=body, size_hint=(.94, .82))
+        popup = Popup(title='实际执行的软件操作', content=body, size_hint=POPUP_LARGE)
         for row in rows:
             info = field(row['name'] + (' · 已撤销' if row['undone'] else ' · 已执行') + '\n' + row['result'],
                          readonly=True, size_hint_y=None, height=dp(110))
@@ -272,8 +281,8 @@ class MessageListMixin:
             feedback.text = '已定位并选中原文'
         body.add_widget(button('定位原文', find, size_hint_y=None, height=dp(34)))
         query.bind(on_text_validate=find)
-        popup = Popup(title='已发送附件', content=body, size_hint=(.94, .85))
-        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(40)))
+        popup = Popup(title='已发送附件', content=body, size_hint=POPUP_LARGE)
+        body.add_widget(button('关闭', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def project_citations(self, text):
@@ -300,16 +309,16 @@ class MessageListMixin:
 
     def add_actions(self, box, node):
         box.source_label.parent.remove_widget(box.source_label)
-        header = BoxLayout(size_hint_y=None, height=dp(23), spacing=dp(4))
+        header = BoxLayout(size_hint_y=None, height=dp(24) * appearance.font_scale, spacing=dp(4))
         role = '你' if node['role'] == 'user' else (node['model'] or 'AI')
         who = label(role)
-        who.font_size = dp(10)
+        who.font_size = dp(11) * appearance.font_scale
         who.shorten = True
         who.shorten_from = 'right'
         who.color = theme.VFD_BLUE if node['role'] == 'user' else theme.VFD_CYAN
         header.add_widget(who)
-        clock = label(timestamp(node['created']), size_hint_x=None, width=dp(40))
-        clock.font_size = dp(10)
+        clock = label(timestamp(node['created']), size_hint_x=None, width=dp(44) * appearance.font_scale)
+        clock.font_size = dp(11) * appearance.font_scale
         clock.color = theme.TEXT_MUTED
         header.add_widget(clock)
         header.add_widget(self.icon_button('⋮', lambda: self.message_menu(node)))
@@ -319,11 +328,13 @@ class MessageListMixin:
                      'cancelled': '已停止', 'interrupted': '已中断'}.get(node['state'], node['state'])
             if node['state'] != 'complete':
                 meta = label(state, size_hint_y=None, height=dp(20))
-                meta.font_size = dp(10)
+                meta.font_size = dp(11) * appearance.font_scale
+                meta.color = theme.VFD_ORANGE if node['state'] in ('failed', 'interrupted') else theme.TEXT_SECONDARY
                 box.add_widget(meta)
             if node['error']:
                 problem = label(node['error'], size_hint_y=None, height=dp(36))
-                problem.font_size = dp(11)
+                problem.font_size = dp(11) * appearance.font_scale
+                problem.color = theme.VFD_ORANGE
                 box.add_widget(problem)
         siblings = self.history.siblings(node)
         if len(siblings) > 1:
@@ -345,6 +356,7 @@ class MessageListMixin:
                     (f'代码 {index} · {lang or "纯文本"}', lambda value=value: Clipboard.copy(value))
                     for index, (value, lang) in enumerate(code, 1)])))
         actions.append(('引用并提问', lambda: self.quote_message(node)))
+        actions.append(None)  # copy / quote  |  edit / regenerate / review
         if node['role'] == 'user':
             actions.append(('编辑并创建分支', lambda: self.edit_message(node)))
             from .lan_opencode import retry_choices
@@ -354,6 +366,7 @@ class MessageListMixin:
             actions.append(('重试 / 重新生成', lambda: self.regenerate(node)))
             if node['text'] and node['state'] == 'complete':
                 actions.append(('请另一模型复核（额外1次调用）', lambda: self.choose_reviewer(node)))
+            actions.append(None)  # records that never call a model
             if self.history.db.execute('SELECT 1 FROM answer_reviews WHERE message_id=?', (node['id'],)).fetchone():
                 actions.append(('查看已有复核（不调用模型）', lambda: self.show_answer_reviews(node['id'])))
             discussion = self.history.db.execute('SELECT content FROM collaborations WHERE reply_id=?', (node['id'],)).fetchone()
@@ -364,6 +377,8 @@ class MessageListMixin:
             row = self.history.db.execute('SELECT content FROM web_sources WHERE reply_id=?', (node['id'],)).fetchone()
             if row:
                 actions.append(('查看网页来源', lambda: self.view_web_sources(row[0])))
+        if node['role'] == 'user':
+            actions.append(None)
         actions.extend([('消息详情', lambda: self.message_details(node)),
                         ('删除此分支', lambda: self.delete_message(node))])
         self.action_sheet('消息操作', actions)
@@ -391,12 +406,12 @@ class MessageListMixin:
         body = BoxLayout(orientation='vertical', spacing=dp(6))
         output = field('正在独立复核…', readonly=True)
         body.add_widget(output)
-        popup = Popup(title='复核 / ' + profile['model'], content=body, size_hint=(.94, .8))
+        popup = Popup(title='复核 / ' + profile['model'], content=body, size_hint=POPUP_LARGE)
         cancel = threading.Event()
         self.review_cancel = cancel
         self.review_busy = True
         popup.bind(on_dismiss=lambda *_: cancel.set())
-        body.add_widget(button('关闭 / 停止', popup.dismiss, size_hint_y=None, height=dp(40)))
+        body.add_widget(button('关闭 / 停止', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
         def worker():
             try:
@@ -423,8 +438,8 @@ class MessageListMixin:
         rows = self.history.db.execute('SELECT * FROM answer_reviews WHERE message_id=? ORDER BY id', (message_id,)).fetchall()
         body = BoxLayout(orientation='vertical')
         body.add_widget(field('\n\n────────\n\n'.join(row['model'] + ' · ' + timestamp(row['created'], full=True) + '\n' + row['text'] for row in rows), readonly=True))
-        popup = Popup(title='已保存的复核意见', content=body, size_hint=(.94, .82))
-        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(36)))
+        popup = Popup(title='已保存的复核意见', content=body, size_hint=POPUP_LARGE)
+        body.add_widget(button('关闭', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def quote_message(self, node):
@@ -440,8 +455,8 @@ class MessageListMixin:
                          '\n\n交叉评审：\n' + item.get('review', item.get('review_error', '未开启或未参与')))
         body = BoxLayout(orientation='vertical')
         body.add_widget(field('\n\n────────\n\n'.join(parts), readonly=True))
-        popup = Popup(title='协作过程 / 最终答复由主模型整合', content=body, size_hint=(.94, .86))
-        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(36)))
+        popup = Popup(title='协作过程 / 最终答复由主模型整合', content=body, size_hint=POPUP_LARGE)
+        body.add_widget(button('关闭', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def view_web_sources(self, serialized):
@@ -453,9 +468,9 @@ class MessageListMixin:
     def message_details(self, node):
         text = f"发送时间：{timestamp(node['created'], full=True)}\n\n模型：{node['model'] or '未记录'}\n服务商：{node['provider'] or '未记录'}\n状态：{node['state']}"
         body = BoxLayout(orientation='vertical', spacing=dp(8))
-        body.add_widget(label(text))
-        popup = Popup(title='消息详情', content=body, size_hint=(.9, .45))
-        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(40)))
+        body.add_widget(message(text))
+        popup = fit_popup(Popup(title='消息详情', content=body), body)
+        body.add_widget(button('关闭', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def select_branch(self, message_id):
@@ -473,7 +488,7 @@ class MessageListMixin:
         editor = field(node['text'], multiline=True)
         body.add_widget(editor)
         body.add_widget(label('发送后创建新分支；原问题和后续回答仍保留。', size_hint_y=None, height=dp(40)))
-        popup = Popup(title='编辑问题 / 新分支', content=body, size_hint=(.92, .65))
+        popup = Popup(title='编辑问题 / 新分支', content=body, size_hint=POPUP_FORM)
         def submit():
             if not editor.text.strip() and not node['image'] and not self.history.files(node['id']):
                 return
@@ -483,8 +498,8 @@ class MessageListMixin:
             self.pending_files = self.history.files(node['id'])
             popup.dismiss()
             self.send(edit=True)
-        body.add_widget(button('创建分支并发送', submit, size_hint_y=None, height=dp(44)))
-        body.add_widget(button('取消', popup.dismiss, size_hint_y=None, height=dp(36)))
+        body.add_widget(button('创建分支并发送', submit, tone='primary', size_hint_y=None, height=dp(44)))
+        body.add_widget(button('取消', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def regenerate(self, node):
@@ -498,14 +513,14 @@ class MessageListMixin:
         if self.busy:
             return self.notice('请先停止当前回答')
         body = BoxLayout(orientation='vertical', spacing=dp(8))
-        body.add_widget(label('删除这条消息及其后续分支？其他版本保留。'))
-        popup = Popup(title='删除分支', content=body, size_hint=(.9, .3))
+        body.add_widget(message('删除这条消息及其后续分支？其他版本保留。'))
+        popup = fit_popup(Popup(title='删除分支', content=body), body)
         def remove():
             self.history.remove_branch(node['id'])
             self.render()
             popup.dismiss()
-        body.add_widget(button('确认删除', remove))
-        body.add_widget(button('取消', popup.dismiss))
+        body.add_widget(button('确认删除', remove, tone='danger', size_hint_y=None, height=dp(44)))
+        body.add_widget(button('取消', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def new_chat(self):
@@ -587,7 +602,7 @@ class MessageListMixin:
                 title_row.add_widget(self.icon_button('⋮', options))
                 row.add_widget(title_row)
                 stamp = label('更新于 ' + timestamp(chat['updated'], full=True), size_hint_y=None, height=dp(22))
-                stamp.font_size = dp(10)
+                stamp.font_size = dp(11) * appearance.font_scale
                 stamp.color = theme.TEXT_MUTED
                 row.add_widget(stamp)
                 listing.add_widget(row)
@@ -602,21 +617,22 @@ class MessageListMixin:
 
     def rename(self, cid, title, parent):
         body = BoxLayout(orientation="vertical", spacing=dp(8))
-        value = field(title, multiline=False)
+        value = field(title, multiline=False, size_hint_y=None, height=dp(44))
         body.add_widget(value)
-        popup = Popup(title="重命名", content=body, size_hint=(.9, .35))
+        popup = fit_popup(Popup(title="重命名", content=body), body)
         def save():
             self.history.rename(cid, value.text)
             popup.dismiss()
             parent.dismiss()
             self.open_history()
-        body.add_widget(button("保存", save))
+        body.add_widget(button("保存", save, tone='primary', size_hint_y=None, height=dp(44)))
+        body.add_widget(button("取消", popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()
 
     def confirm_delete(self, cid, parent):
         body = BoxLayout(orientation="vertical", spacing=dp(8))
-        body.add_widget(label("删除后无法恢复，确认删除？"))
-        popup = Popup(title="删除对话", content=body, size_hint=(.9, .32))
+        body.add_widget(message("删除后无法恢复，确认删除？"))
+        popup = fit_popup(Popup(title="删除对话", content=body), body)
         def delete():
             self.history.delete(cid)
             if cid == self.chat_id:
@@ -625,6 +641,6 @@ class MessageListMixin:
                 self.render()
             popup.dismiss()
             parent.dismiss()
-        body.add_widget(button("确认删除", delete))
-        body.add_widget(button("取消", popup.dismiss))
+        body.add_widget(button("确认删除", delete, tone='danger', size_hint_y=None, height=dp(44)))
+        body.add_widget(button("取消", popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         popup.open()

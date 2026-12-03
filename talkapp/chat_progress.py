@@ -7,12 +7,14 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.widget import Widget
 from .progress import parse_steps, has_requirements
 import re
 from . import theme
 from .legacy_widgets import surface
+from utils import fx
 from utils.appearance import state as appearance
-from .widgets import TEXT, button, label, field
+from .widgets import POPUP_FORM, POPUP_LARGE, TEXT, LedMeter, button, divider, label, field
 
 
 class ProgressMixin:
@@ -34,7 +36,7 @@ class ProgressMixin:
     def open_progress(self):
         cid = self.chat_id
         body = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
-        popup = Popup(title='当前对话 · 完成步骤', content=body, size_hint=(.94, .84))
+        popup = Popup(title='当前对话 · 完成步骤', content=body, size_hint=POPUP_LARGE)
         scroll = ScrollView(do_scroll_x=False)
         listing = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(6))
         listing.bind(minimum_height=listing.setter('height'))
@@ -53,7 +55,7 @@ class ProgressMixin:
             form.add_widget(wrapped('每条目标之间空一行。'))
             entry = field(self.history.goal(cid))
             form.add_widget(entry)
-            editor = Popup(title='编辑终极目标', content=form, size_hint=(.92, .72))
+            editor = Popup(title='编辑终极目标', content=form, size_hint=POPUP_FORM)
 
             def save():
                 try:
@@ -64,8 +66,8 @@ class ProgressMixin:
                 populate()
                 editor.dismiss()
 
-            form.add_widget(button('保存', save, size_hint_y=None, height=dp(42)))
-            form.add_widget(button('取消', editor.dismiss, size_hint_y=None, height=dp(36)))
+            form.add_widget(button('保存', save, tone='primary', size_hint_y=None, height=dp(44)))
+            form.add_widget(button('取消', editor.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
             editor.open()
 
         def toggle_completed():
@@ -73,41 +75,78 @@ class ProgressMixin:
             completed_expanded = not completed_expanded
             populate()
 
+        def section(title, action=None, count=None):
+            row = BoxLayout(size_hint_y=None, height=dp(34) * appearance.font_scale, spacing=dp(6))
+            caption = label(title)
+            caption.color = theme.VFD_ORANGE
+            caption.font_size = dp(12) * appearance.font_scale
+            row.add_widget(caption)
+            if count is not None:
+                tally = label(count, size_hint_x=None, width=dp(64))
+                tally.halign = 'right'
+                tally.color = theme.LED_GREEN
+                tally.font_size = dp(12) * appearance.font_scale
+                row.add_widget(tally)
+            if action:
+                control = button(action[0], action[1], tone='ghost', size_hint_x=None, width=dp(96))
+                control.color = theme.VFD_CYAN
+                row.add_widget(control)
+            listing.add_widget(row)
+            listing.add_widget(divider(dp(5)))
+
         def populate():
             listing.clear_widgets()
-            header = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(6))
-            header.add_widget(label('终极目标'))
-            header.add_widget(button('编辑目标', edit_goals, size_hint_x=None, width=dp(100)))
-            listing.add_widget(header)
+            section('终极目标', action=('编辑目标', edit_goals))
             goals = self.history.goals(cid)
             for index, goal in enumerate(goals, 1):
-                card = wrapped(f'{index}. {goal}', 12)
-                surface(card, theme.DISPLAY_GLASS, theme.METAL_LIGHT)
+                card = wrapped(f'{index}. {goal}', 13)
+                surface(card, theme.DISPLAY_GLASS)
+                fx.surface(card, 'glass', theme.VFD_CYAN, cut=6)
                 listing.add_widget(card)
             if not goals:
-                listing.add_widget(wrapped('尚未设置，可在这里编辑，或告诉 AI 你的终极目标。', 12))
-            listing.add_widget(wrapped('执行步骤'))
+                hint = wrapped('尚未设置，可在这里编辑，或告诉 AI 你的终极目标。', 12)
+                hint.color = theme.TEXT_MUTED
+                listing.add_widget(hint)
             values = self.history.steps(cid)
+            done = sum(item['done'] for item in values)
+            listing.add_widget(Widget(size_hint_y=None, height=dp(6)))
+            section('执行步骤', count=f'{done}/{len(values)}' if values else None)
+            if values:
+                listing.add_widget(LedMeter(done, len(values)))
             summary, folded_ids = self.history.step_fold(cid)
             if not values:
-                listing.add_widget(label('还没有步骤。提出需求后会自动整理，也可点击下方提取。', size_hint_y=None, height=dp(60)))
+                hint = wrapped('还没有步骤。提出需求后会自动整理，也可点击下方提取。', 12)
+                hint.color = theme.TEXT_MUTED
+                listing.add_widget(hint)
             if folded_ids:
                 action = '收起' if completed_expanded else '展开'
-                listing.add_widget(button(f'已完成 {len(folded_ids)} 项 · {action}明细', toggle_completed,
-                                          size_hint_y=None, height=dp(42)))
-                listing.add_widget(wrapped(summary, 12))
+                fold = button(f'已完成 {len(folded_ids)} 项 · {action}明细', toggle_completed,
+                              size_hint_y=None, height=dp(44))
+                fold.color = theme.LED_GREEN
+                listing.add_widget(fold)
+                brief = wrapped(summary, 12)
+                brief.color = theme.TEXT_SECONDARY
+                listing.add_widget(brief)
             for index, item in enumerate(values, 1):
                 if item['id'] in folded_ids and not completed_expanded:
                     continue
-                row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(6))
-                toggle = button('✓' if item['done'] else '○', lambda value=item: change(value), size_hint_x=None, width=dp(40))
+                row = BoxLayout(size_hint_y=None, height=dp(46) * appearance.font_scale, spacing=dp(6))
+                toggle = button('✓' if item['done'] else '○', lambda value=item: change(value),
+                                tone='ghost', size_hint_x=None, width=dp(44))
                 toggle.font_name = 'Symbols'
                 toggle.color = theme.LED_GREEN if item['done'] else theme.TEXT_MUTED
                 row.add_widget(toggle)
                 caption = f"{index}. {item['title']}" + (' · 当前' if item['active'] else '')
                 step = button(caption, lambda value=item: details(value))
                 step.shorten = True
-                step.color = theme.TEXT_MUTED if item['done'] else theme.VFD_CYAN
+                step.shorten_from = 'right'
+                step.halign = 'left'
+                step.bind(size=lambda w, s: setattr(w, 'text_size', (max(1, s[0] - dp(16)), s[1])))
+                step.valign = 'middle'
+                if item['done']:
+                    step.color, step.background_color = theme.TEXT_MUTED, (0, 0, 0, 0)
+                else:
+                    step.color = theme.VFD_ORANGE if item['active'] else theme.VFD_CYAN
                 row.add_widget(step)
                 listing.add_widget(row)
         def change(item):
@@ -119,7 +158,7 @@ class ProgressMixin:
             description = ScrollView(do_scroll_x=False)
             description.add_widget(wrapped(item['title'] + ('\n\n' + item['detail'] if item['detail'] else '')))
             form.add_widget(description)
-            detail = Popup(title='步骤详情', content=form, size_hint=(.92, .68))
+            detail = Popup(title='步骤详情', content=form, size_hint=POPUP_FORM)
             def proceed():
                 self.history.step_state(item['id'], active=True)
                 self.input.text = f"接下来进行这一步：{item['title']}。\n{item['detail']}\n请结合之前的讨论告诉我现在具体该怎么做。"
@@ -128,8 +167,8 @@ class ProgressMixin:
                 detail.dismiss()
                 popup.dismiss()
                 self.notice('已放入下一步提醒，确认后发送')
-            form.add_widget(button('提醒我进行这一步', proceed, size_hint_y=None, height=dp(42)))
-            form.add_widget(button('标为未完成' if item['done'] else '标为完成', lambda: (change(item), detail.dismiss()), size_hint_y=None, height=dp(40)))
+            form.add_widget(button('提醒我进行这一步', proceed, tone='primary', size_hint_y=None, height=dp(44)))
+            form.add_widget(button('标为未完成' if item['done'] else '标为完成', lambda: (change(item), detail.dismiss()), size_hint_y=None, height=dp(44)))
             def delete():
                 if self.history.delete_step(cid, item['id']):
                     self.refresh_progress()
@@ -137,15 +176,15 @@ class ProgressMixin:
                     self.notice('已删除本机步骤，不影响另一端')
                 detail.dismiss()
             form.add_widget(button('删除步骤（仅本机）', lambda: self.action_sheet(
-                '删除这一步？另一端不受影响', [('确认删除步骤', delete)]), size_hint_y=None, height=dp(40)))
-            form.add_widget(button('关闭', detail.dismiss, size_hint_y=None, height=dp(36)))
+                '删除这一步？另一端不受影响', [('确认删除步骤', delete)]), tone='danger', size_hint_y=None, height=dp(44)))
+            form.add_widget(button('关闭', detail.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
             detail.open()
         scroll.add_widget(listing)
         body.add_widget(scroll)
         def extract():
             self.extract_progress(force=True, callback=populate)
-        body.add_widget(button('从当前对话提取 / 补充步骤', extract, size_hint_y=None, height=dp(40)))
-        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(36)))
+        body.add_widget(button('从当前对话提取 / 补充步骤', extract, size_hint_y=None, height=dp(44)))
+        body.add_widget(button('关闭', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44)))
         populate()
         popup.open()
 

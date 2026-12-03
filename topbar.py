@@ -121,7 +121,7 @@ class SystemBus(BoxLayout):
     def __init__(self, **kwargs):
         super().__init__(orientation="vertical", size_hint=(None, None),
                          size=(dp(136), dp(46)), padding=[dp(5), dp(3)],
-                         spacing=dp(2), **kwargs)
+                         spacing=dp(1), **kwargs)
         with self.canvas.before:
             Color(*theme.PANEL)
             self._bg = Rectangle(pos=self.pos, size=self.size)
@@ -131,13 +131,14 @@ class SystemBus(BoxLayout):
             self._highlight = Rectangle(pos=self.pos, size=(self.width, dp(1)))
         self.bind(pos=self._draw_frame, size=self._draw_frame)
 
-        top = BoxLayout(size_hint_y=None, height=dp(10), spacing=dp(4))
-        bus_label = Label(text="SYSTEM BUS", color=theme.METAL_LIGHT, font_size=dp(8),
-                          halign="left", valign="middle")
+        # Smallest top-bar text is 9dp; live values (clock, mode) use 10-11dp.
+        top = BoxLayout(size_hint_y=None, height=dp(11), spacing=dp(4))
+        bus_label = Label(text="SYSTEM BUS", color=theme.METAL_LIGHT, font_size=dp(9),
+                          halign="left", valign="middle", shorten=True, shorten_from="right")
         bus_label.bind(size=bus_label.setter("text_size"))
         top.add_widget(bus_label)
-        self._time = Label(text="--:--:--", color=theme.VFD_ORANGE, font_size=dp(9),
-                           size_hint_x=None, width=dp(52), halign="right", valign="middle")
+        self._time = Label(text="--:--:--", color=theme.VFD_ORANGE, font_size=dp(11),
+                           size_hint_x=None, width=dp(54), halign="right", valign="middle")
         self._time.bind(size=self._time.setter("text_size"))
         top.add_widget(self._time)
         self.add_widget(top)
@@ -148,8 +149,8 @@ class SystemBus(BoxLayout):
                 ("AI", theme.VFD_ORANGE, True),
                 ("SYN", theme.LED_GREEN, False)):
             rail = BoxLayout(spacing=dp(2))
-            label = Label(text=label_text, color=theme.TEXT_MUTED, font_size=dp(8),
-                          size_hint_x=None, width=dp(18), halign="left", valign="middle")
+            label = Label(text=label_text, color=theme.TEXT_MUTED, font_size=dp(9),
+                          size_hint_x=None, width=dp(20), halign="left", valign="middle")
             label.bind(size=label.setter("text_size"))
             rail.add_widget(label)
             lamp = StatusLamp(color=color, breathe=breathe,
@@ -161,7 +162,7 @@ class SystemBus(BoxLayout):
         self.add_widget(rails)
 
         mode_row = BoxLayout(size_hint_y=None, height=dp(15), spacing=dp(4))
-        mode_label = Label(font_size=dp(10), size_hint_x=None, width=dp(24),
+        mode_label = Label(font_size=dp(11), size_hint_x=None, width=dp(26),
                            halign="left", valign="middle")
         mode_label.bind(size=mode_label.setter("text_size"))
         mode_row.add_widget(mode_label)
@@ -173,24 +174,9 @@ class SystemBus(BoxLayout):
 
     def _refresh_time(self, *_):
         self._refresh_ai_state()
-        session = db.get_today_training_session()
-        if not session:
-            self._time.text = "--:--:--"
-            self._time.color = theme.TEXT_MUTED
-            return True
-        if session.get("duration_seconds") is not None:
-            elapsed = int(session["duration_seconds"])
-            self._time.color = theme.LED_GREEN
-        else:
-            try:
-                started = datetime.fromisoformat(session["started_at"])
-                elapsed = max(0, int((datetime.now() - started).total_seconds()))
-            except (TypeError, ValueError):
-                elapsed = 0
-            self._time.color = theme.VFD_ORANGE
-        hours, remainder = divmod(elapsed, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        self._time.text = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        # Live clock; the old fitness workout timer had no data source in this app.
+        self._time.text = datetime.now().strftime("%H:%M:%S")
+        self._time.color = theme.VFD_ORANGE
         return True
 
     def _refresh_ai_state(self):
@@ -243,23 +229,25 @@ class ChannelDisplay(BoxLayout):
         self.bind(pos=self._draw_frame, size=self._draw_frame)
 
         english, _, chinese = title_text.partition("\n")
-        top = BoxLayout(size_hint_y=None, height=dp(10), spacing=dp(4))
+        top = BoxLayout(size_hint_y=None, height=dp(11), spacing=dp(4))
         channel_label = Label(text="ACTIVE CHANNEL", color=theme.VFD_ORANGE,
-                              font_size=dp(8), halign="left", valign="middle")
+                              font_size=dp(9), halign="left", valign="middle",
+                              shorten=True, shorten_from="right")
         channel_label.bind(size=channel_label.setter("text_size"))
         top.add_widget(channel_label)
-        self._date_label = Label(text="", color=theme.VFD_BLUE, font_size=dp(8),
+        self._date_label = Label(text="", color=theme.VFD_BLUE, font_size=dp(9),
                                  size_hint_x=None, width=dp(58), halign="right", valign="middle")
         self._date_label.bind(size=self._date_label.setter("text_size"))
         top.add_widget(self._date_label)
         self.add_widget(top)
 
         page = Label(text=f"[b]{english} / {chinese or english}[/b]", markup=True,
-                     color=theme.TEXT_PRIMARY, font_size=dp(9),
-                     size_hint_y=None, height=dp(11), halign="left", valign="middle")
+                     color=theme.TEXT_PRIMARY, font_size=dp(10.5),
+                     size_hint_y=None, height=dp(13), halign="left", valign="middle",
+                     shorten=True, shorten_from="right")
         page.bind(size=page.setter("text_size"))
         self.add_widget(page)
-        self._schedule = MiniSchedule(size_hint_y=None, height=dp(11))
+        self._schedule = MiniSchedule(size_hint_y=None, height=dp(10))
         self.add_widget(self._schedule)
         self._date_timer = Clock.schedule_interval(self._refresh_date, 60)
         self._refresh_date()

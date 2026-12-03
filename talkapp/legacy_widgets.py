@@ -48,8 +48,18 @@ class Bubble(BoxLayout):
         with self.canvas.before:
             Color(*(theme.VFD_BLUE if kind == "user" else theme.BORDER_DIM))
             edge = Rectangle(pos=self.pos, size=(dp(2), self.height))
-        self.bind(pos=lambda _, p: setattr(edge, "pos", p),
-                  size=lambda _, s: setattr(edge, "size", (dp(2), s[1])))
+
+        def place_edge(*_):
+            # User signal enters from the right, AI data from the left.
+            edge.pos = (self.right - dp(2), self.y) if kind == 'user' else self.pos
+            edge.size = (dp(2), self.height)
+        self.bind(pos=place_edge, size=place_edge)
+        self.wide = False
+        self._host = None
+        if kind == 'user':
+            # Right-aligned, sized to the text, at most 82% of the list width.
+            self.size_hint_x = None
+            self.pos_hint = {'right': 1}
         source = Label(text="LOCAL TX" if kind == "user" else "AI DATA RX",
                               color=theme.CHASSIS if kind == "user" else theme.VFD_CYAN,
                               font_size=dp(9), size_hint_y=None, height=dp(12),
@@ -69,6 +79,39 @@ class Bubble(BoxLayout):
         appearance.bind(enhanced=self.update_theme)
         self.update_theme()
         resize()
+        if kind == 'user':
+            self.content.bind(text=self.fit_width)
+
+    def on_parent(self, _widget, parent):
+        if self.kind != 'user':
+            return
+        # Bound methods are weak references in Kivy, so discarded bubbles are still collected.
+        if self._host is not None:
+            self._host.unbind(width=self.fit_width)
+        self._host = parent
+        if parent is not None:
+            parent.bind(width=self.fit_width)
+            self.fit_width()
+
+    def fit_width(self, *_):
+        host = self._host
+        if self.kind != 'user' or host is None:
+            return
+        padding = getattr(host, 'padding', (0, 0, 0, 0))
+        inner = host.width - (padding[0] + padding[2] if len(padding) == 4 else 0)
+        floor = dp(160) * max(1, appearance.font_scale)
+        limit = max(floor, inner * .82)
+        if self.wide:
+            self.width = limit
+            return
+        from kivy.core.text import Label as CoreLabel
+        measure = CoreLabel(font_name=self.content.font_name, font_size=self.content.font_size)
+        widest = 0
+        for line in self.content.text.splitlines()[:40]:
+            widest = max(widest, measure.get_extents(line)[0])
+            if widest >= limit:
+                break
+        self.width = min(limit, max(floor, widest + dp(34)))
 
     def update_theme(self, *_):
         if self.kind == 'user':

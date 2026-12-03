@@ -2,17 +2,12 @@
 from dataclasses import dataclass, replace
 
 COMPACT_AT = 200_000
-INTERACTIVE_LIMIT = 16_000
-INTERACTIVE_OUTPUT_LIMIT = 4_096
 RECENT_TURNS = 3
 OLD_IMAGE_NOTE = '（此处上一轮附有图片，本次未重复发送）'
 
 
 def interactive_config(config):
-    limit = min(INTERACTIVE_LIMIT, config.context_tokens, config.model_context_limit)
-    # Large profile reserves should not crowd out images and context in routine chat.
-    return replace(config, context_tokens=limit,
-                   max_output_tokens=min(config.max_output_tokens, INTERACTIVE_OUTPUT_LIMIT, limit // 2))
+    return replace(config, context_tokens=min(config.context_tokens, config.model_context_limit))
 
 
 def limit_recent(nodes, config, *, prefix=''):
