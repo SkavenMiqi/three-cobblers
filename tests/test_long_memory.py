@@ -83,3 +83,57 @@ class LongMemoryTests(unittest.TestCase):
         self.assertEqual(self.h.memory_jobs(), [])
         self.h.delete(chat)
         self.assertFalse(self.h.apply_memory(job, [self.fact('迟到结果')]))
+
+    def test_archive_wakes_only_on_relevant_use_and_core_survives(self):
+        chat, user, job = self.turn('喜欢短句，用过 UT139C')
+        self.h.apply_memory(job, [dict(self.fact('喜欢短句', key='style'), priority='core'),
+                                  self.fact('仪表 UT139C', key='meter')])
+        with self.h.db:
+            self.h.db.execute("UPDATE messages SET created=datetime('now','-120 days') WHERE id=?", (user,))
+        self.assertEqual([m['key'] for m in self.h.long_memories(chat, '你好', mode='轻量')], ['style'])
+        self.assertEqual([m['key'] for m in self.h.long_memories(chat, '天气', mode='日常')], ['style'])
+        matches = self.h.long_memories(chat, 'UT139C', mode='回溯')
+        self.assertEqual(matches[0]['layer'], '归档')
+        self.h.touch_memories(matches)
+        items = {m['key']: m for m in self.h.long_memories(chat)}
+        self.assertEqual(items['meter']['layer'], '活跃')
+        self.assertEqual(items['style']['uses'], 0)
+
+    def test_ai_merge_is_scoped_and_reversible(self):
+        from talkapp.memory import merge_facts
+        chat, _, first = self.turn('偏好先看例子，语言要简洁')
+        self.h.apply_memory(first, [self.fact('先看例子', key='style'), self.fact('语言简洁', key='tone'),
+                                    self.fact('项目调试记录', category='project', key='tone')])
+        other, _, next_job = self.turn('喜欢简短示例')
+        facts = parse_facts('[{"category":"user","key":"style","text":"喜欢简短示例","priority":"core","merge_keys":["tone","unknown"]}]')
+        merged = merge_facts(facts, self.h.long_memories(other, confirmed=False))
+        self.assertEqual(len(merged), 2)
+        self.h.apply_memory(next_job, merged)
+        self.assertEqual({m['text'] for m in self.h.long_memories(chat)}, {'喜欢简短示例', '项目调试记录'})
+        self.h.delete(other)
+        self.assertEqual(len(self.h.long_memories(chat)), 3)
+
+    def test_budget_varies_without_changing_user_settings(self):
+        from talkapp.storage import Config
+        from talkapp.memory import memory_plan
+        config = Config(context_tokens=22000, max_output_tokens=4000)
+        plans = [memory_plan(t, config) for t in ('你好', '电阻的作用', '继续', '还记得上次测量的值吗')]
+        self.assertEqual(plans[0].history, 0)
+        self.assertTrue(all(a.history < b.history and a.facts < b.facts for a,b in zip(plans, plans[1:])))
+        self.assertEqual((config.context_tokens,config.max_output_tokens), (22000,4000))
+
+    def test_fact_index_cannot_revive_an_outdated_match(self):
+        old, _, job = self.turn('仪表 UT139C')
+        self.h.apply_memory(job, [self.fact('仪表 UT139C', key='meter_model', category='fact')])
+        while self.h.index_batch(self.h.db):
+            pass
+        self.assertTrue(self.h.long_memories(old, 'UT139C', mode='日常'))
+        new, _, job = self.turn('仪表更换为 UT61E')
+        self.h.apply_memory(job, [self.fact('仪表 UT61E', key='meter-model', category='fact')])
+        self.assertFalse(self.h.long_memories(new, 'UT139C', mode='回溯'))
+        while self.h.index_batch(self.h.db):
+            pass
+        self.assertFalse(self.h.long_memories(new, 'UT139C', mode='回溯'))
+        self.assertEqual(self.h.long_memories(new, 'UT61E', mode='回溯')[0]['text'], '仪表 UT61E')
+        self.h.delete(new)
+        self.assertTrue(self.h.long_memories(old, 'UT139C', mode='回溯'))

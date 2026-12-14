@@ -192,24 +192,32 @@ def execute(history, chat_id, name, args, *, leaf=None):
             raise ValueError('查询需为文字')
         return {'sources': retrieve(history, args['query'][:500], chat_id)}
     if name == 'search_current_chat':
-        from .memory import terms, excerpt
+        from .memory import terms, excerpt, indexed_candidates
         query = args.get('query')
         if not isinstance(query, str) or not query.strip():
             raise ValueError('查询需为非空文字')
         tokens = set(terms(query[:500]))
-        path = history.path(chat_id, leaf)
-        if path and path[-1]['role'] == 'assistant' and path[-1]['state'] == 'generating':
-            path = path[:-1]
-        if path and path[-1]['role'] == 'user':
-            path = path[:-1]
+        branch = history.branch_ids(chat_id, leaf)
+        tip = leaf if leaf is not None else history.db.execute('SELECT active_leaf FROM chats WHERE id=?', (chat_id,)).fetchone()[0]
+        for _ in range(2):
+            if tip not in branch:
+                break
+            role, state, parent = history.db.execute('SELECT role,state,parent_id FROM messages WHERE id=?', (tip,)).fetchone()
+            if role != 'user' and state != 'generating':
+                break
+            branch.remove(tip)
+            if role == 'user':
+                break
+            tip = parent
         matches = []
         blocked = history.superseded_sources()
-        transcripts = dict(history.db.execute('''SELECT t.message_id,t.text FROM audio_parses t
-            JOIN messages m ON m.id=t.message_id WHERE m.chat_id=?''', (chat_id,)))
-        for node in path:
-            if node['state'] != 'complete' or node['id'] in blocked or node['parent_id'] in blocked:
+        prefix, params = indexed_candidates(tokens)
+        rows = history.db.execute(prefix + '''SELECT m.id,m.role,m.parent_id,coalesce(t.text,m.text) AS text
+            FROM candidates k JOIN messages m ON m.id=k.id LEFT JOIN audio_parses t ON t.message_id=m.id
+            WHERE m.chat_id=? AND m.state='complete' ''', (*params, chat_id)) if tokens else ()
+        for node in rows:
+            if node['id'] not in branch or node['id'] in blocked or node['parent_id'] in blocked:
                 continue
-            node['text'] = transcripts.get(node['id'], node['text'])
             hits = tokens.intersection(terms(node['text']))
             score = sum(3 if token.isascii() else 1 for token in hits)
             if score:

@@ -10,8 +10,8 @@ from .client import OPENCODE_GO_BASE, image_list, stream_reply, messages_for_api
 from .app_tools import TOOLS, INSTRUCTIONS, chat_tools, execute as execute_app_tool
 from .context import plan_context, context_rows, context_prompt, project_summary_context, compaction_slice, estimate, interactive_config, fit_chat_context, prepare_tool_round, recent_chat_turns, stable_chat_window, window_compaction, without_old_images
 from . import diagram, photo_annotations
-from .memory import retrieve, recall_query, recall_variants
-from .memory import FACT_INSTRUCTIONS, parse_facts, long_memory_prompt
+from .memory import retrieve, recall_query, recall_variants, memory_plan
+from .memory import FACT_INSTRUCTIONS, parse_facts, merge_facts, long_memory_prompt
 from .reading import select_passages
 from . import web_tools
 from .text_settings import ReadingConfig
@@ -617,20 +617,30 @@ class ReplyMixin:
                         summary if len(summary) <= length else summary[:length // 2] + '…' + summary[-length // 2:])
                         for length in (1200, 650, 220))
                     remembered, recalled, related_summaries = [], [], []
+                    plan = memory_plan(query, wire_config, continuing=continuing)
                     if use_memory and history_file:
                         from contextlib import closing
                         from sqlite3 import OperationalError
                         query = recall_query(path, current_step['title'] if current_step else '')
                         try:
                             with closing(History.reader(history_file)) as reader:
-                                remembered = reader.long_memories(cid, query, budget=min(2500, wire_config.context_tokens // 16))
-                                related_summaries = reader.project_summaries(cid, query=query)
-                                recalled = retrieve(reader, query, cid, before=history_window[0]['id'], automatic=True)
+                                reader.db.execute('BEGIN')
+                                remembered = reader.long_memories(cid, query, budget=plan.facts, mode=plan.mode)
+                                if plan.sources:
+                                    related_summaries = reader.project_summaries(cid, query=query)
+                                    recalled = retrieve(reader, query, cid, limit=plan.sources,
+                                                        before=history_window[0]['id'], automatic=True)
                         except OperationalError:
                             self.notice('历史暂不可读，先按当前对话回答')
-                    memory_options = {long_memory_prompt(remembered[:n]): len(remembered[:n]) for n in (len(remembered), 3, 1)}
+                    memory_options = {}
+                    for n in range(len(remembered), 0, -1):
+                        if memory_options and n not in (3, 1):
+                            continue
+                        part = long_memory_prompt(remembered[:n])
+                        if estimate(part) <= plan.facts:
+                            memory_options[part] = len(remembered[:n])
                     memory_context = tuple(memory_options)
-                    recalled_context = recall_variants(recalled, min(3000, wire_config.context_tokens * .12), query)
+                    recalled_context = recall_variants(recalled, plan.history, query)
                     collaboration = CollaborationConfig.load()
                     priority = (progress_context, harness_context, summary_context, memory_context,
                                 recalled_context, project_summary_context(related_summaries))
@@ -656,8 +666,10 @@ class ReplyMixin:
                         prompt, recent = fit_chat_context(history_window, wire_config, base_prompt,
                                                           (synthesis_prompt(compact), *optional),
                                                           overhead=overhead, preserve_window=True, priority=priority)
+                    used = next((n for part, n in memory_options.items() if part in prompt), 0)
                     self.store_context_report(reply_id, {
-                        '长期记忆条数': next((n for part, n in memory_options.items() if part and part in prompt), 0),
+                        '记忆模式': plan.mode if use_memory else '关闭',
+                        '长期记忆条数': used,
                         '历史原文检索': '已带入相关片段' if any(part in prompt for part in recalled_context) else '未带入',
                         '近期聊天估算tokens': int(sum(estimate(node['text'].split('<attachments>')[0]) for node in recent)),
                         '图片估算tokens': 2400 * sum(len(image_list(node.get('image'))) for node in recent),
@@ -674,6 +686,8 @@ class ReplyMixin:
                                                         harness=harness, observed=observed, selected_tools=selected_tools, harness_request=request_id,
                                                         session_id=session_id, require_search=reading.mode == 'on' and not urls)
                     if not cancel.is_set():
+                        if used and latest[0]:
+                            self.record_memory_hits(remembered[:used])
                         if marker is None:
                             candidate = diagram.unmarked_drawing(latest[0], user_text)
                             if candidate:
@@ -833,36 +847,70 @@ class ReplyMixin:
         if not self.closed:
             self.history.save_digest(item['chat_id'], item['key'], item['text'])
 
-    def summarize_in_background(self, config):
-        if self.closed or not config.is_configured or self.digest_inflight or not self.config.memory_enabled:
+    @mainthread
+    def record_memory_hits(self, items):
+        if not self.closed and self.config.memory_enabled:
+            self.history.touch_memories(items)
+
+    def build_recall_index(self, *_):
+        import sqlite3
+        from contextlib import closing
+        if self.closed or self.busy or self.indexing or not self.config.memory_enabled:
             return
-        # Incremental backfill: each completed user message is processed once.
-        # Up to 4 messages per pass, chronological so corrections see prior facts.
-        pending = self.history.memory_jobs(limit=4)
+        if not self.history.db.execute('SELECT 1 FROM recall_pending UNION ALL SELECT 1 FROM fact_pending LIMIT 1').fetchone():
+            return
+        path = self.history.db.execute('PRAGMA database_list').fetchone()[2]
+        if not path:
+            return
+        self.indexing = True
+        def worker():
+            try:
+                with closing(sqlite3.connect(path, timeout=.3)) as db:
+                    db.execute('PRAGMA foreign_keys=ON')
+                    while not (self.closed or self.busy) and self.config.memory_enabled and History.index_batch(db):
+                        time.sleep(.04)
+            except sqlite3.OperationalError:
+                pass  # Pending rows remain searchable; retry on the next idle interval.
+            finally:
+                self.indexing = False
+        threading.Thread(target=worker, daemon=True).start()
+
+    def summarize_in_background(self, config):
+        if self.closed or self.busy or not config.is_configured or self.digest_inflight or not self.config.memory_enabled:
+            return
+        # Pick the newest batch, then let newer edits see earlier facts from the same batch.
+        pending = self.history.memory_jobs(limit=4)[::-1]
         if not pending:
             return
         self.digest_inflight.add('long_memory')
         self.run_memory_job(config, pending)
 
     def run_memory_job(self, config, pending):
-        if self.closed or not pending or not self.config.memory_enabled:
+        if self.closed or self.busy or not pending or not self.config.memory_enabled:
             self.digest_inflight.discard('long_memory')
             return
         import json
         job = pending[0]
-        known = self.history.long_memories(job['chat_id'], job['text'], budget=2200, confirmed=False)
-        known_text = json.dumps([{'category': item['category'], 'key': item['key'], 'text': item['text']} for item in known], ensure_ascii=False)
+        history_file = self.history.db.execute('PRAGMA database_list').fetchone()[2]
         def worker():
+            from contextlib import closing
             facts = None
             try:
+                with closing(History.reader(history_file)) as reader:
+                    known = reader.long_memories(job['chat_id'], job['text'], budget=2200, confirmed=False,
+                                                 before=job['source_id'], mode='整理')
+                known_text = json.dumps([{k: item[k] for k in ('category', 'key', 'text', 'priority')}
+                                         for item in known], ensure_ascii=False)
                 facts = []
                 for offset in range(0, len(job['text']), 6000):
-                    if self.closed:
+                    if self.closed or self.busy or not self.config.memory_enabled:
+                        facts = None
                         return
                     material = '已知相关记忆（同属性请沿用key）：\n' + known_text + '\n本条用户原话：\n' + job['text'][offset:offset + 6000]
                     raw = self.model_call(config, [('user', material, None)], lambda _: None, threading.Event(),
                         task='memory', prompt=FACT_INSTRUCTIONS, prepared=True)
                     facts.extend(parse_facts(raw))
+                facts = merge_facts(facts, known)
             except Exception:
                 facts = None
             finally:

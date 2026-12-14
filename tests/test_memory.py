@@ -37,6 +37,48 @@ class MemoryTests(unittest.TestCase):
         self.h.append(self.old, 'user', '周末去公园散步', parent=None)
         self.assertEqual(retrieve(self.h, 'Python安卓软件', self.new), [])
 
+    def test_index_backfill_voice_change_and_delete(self):
+        h = self.h
+        voice = h.append(self.old, 'user', '（语音消息）')
+        h.append(self.old, 'assistant', '已记录')
+        with h.db:
+            h.db.execute('INSERT INTO audio_parses VALUES (?,?,?)', (voice, '仪表 UT139C', 'test'))
+        initial = retrieve(h, 'UT139C', self.new)
+        while h.index_batch(h.db, 1):
+            self.assertEqual(retrieve(h, 'UT139C', self.new), initial)
+        self.assertEqual(initial[0]['message_id'], voice)
+        with h.db:
+            h.db.execute('UPDATE audio_parses SET text=? WHERE message_id=?', ('仪表 UT61E', voice))
+        self.assertFalse(retrieve(h, 'UT139C', self.new))
+        self.assertTrue(retrieve(h, 'UT61E', self.new))
+        h.index_batch(h.db)
+        h.append(self.old, 'user', '新分支', parent=None)
+        self.assertFalse(retrieve(h, 'UT61E', self.new))
+        h.select(voice)
+        self.assertTrue(retrieve(h, 'UT61E', self.new))
+        h.delete(self.old)
+        self.assertFalse(h.db.execute('SELECT 1 FROM recall_posting').fetchone())
+        self.assertFalse(h.db.execute('PRAGMA foreign_key_check').fetchall())
+
+    def test_upgrade_persistent_db_preserves_originals(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'history.db'
+            h = History(path)
+            old, new = h.create(), h.create()
+            h.append(old, 'user', '温湿度传感器')
+            h.append(old, 'assistant', '使用 SHT31')
+            h.db.executescript('DELETE FROM memory_branch; DELETE FROM recall_schema; DELETE FROM recall_pending;')
+            h.close()
+            h = History(path)
+            self.assertEqual(h.index_batch(h.db), 2)
+            h.close()
+            h = History(path)
+            self.assertEqual(h.index_batch(h.db), 0)
+            self.assertIn('SHT31', retrieve(h, '温湿度', new)[0]['text'])
+            h.close()
+
     def test_long_message_tail_and_cached_voice_are_recalled_together(self):
         user = self.h.append(self.old, 'user', '（语音消息）')
         with self.h.db:

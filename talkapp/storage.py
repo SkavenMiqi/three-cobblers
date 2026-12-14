@@ -10,11 +10,12 @@ from .output_modes import DEFAULT_MODE, MODES
 
 
 # Follow the selected branch by id only: never fetch old base64 images for recall.
-ACTIVE_PATH = '''WITH RECURSIVE active(chat_id,id) AS (
+BRANCHES = '''WITH RECURSIVE active(chat_id,id) AS (
     SELECT id,active_leaf FROM chats WHERE temporary=0 AND active_leaf IS NOT NULL
     UNION SELECT a.chat_id,m.parent_id FROM active a JOIN messages m
     ON m.id=a.id AND m.chat_id=a.chat_id WHERE m.parent_id IS NOT NULL
 ) '''
+ACTIVE_PATH = 'WITH active AS (SELECT chat_id,id FROM memory_branch) '
 
 
 def data_dir():
@@ -140,6 +141,103 @@ class History:
                 created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
         self._migrate()
+        self._memory_schema()
+
+    def _memory_schema(self):
+        # Ordinary SQLite works even on Android builds without the FTS extension.
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS recall_schema(version INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS memory_branch(
+                id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, chat_id INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS memory_branch_chat ON memory_branch(chat_id,id);
+            CREATE INDEX IF NOT EXISTS recall_parent ON messages(parent_id);
+            CREATE TABLE IF NOT EXISTS recall_pending(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS recall_posting(term TEXT NOT NULL, id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                PRIMARY KEY(term,id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS recall_by_message ON recall_posting(id);
+            CREATE TABLE IF NOT EXISTS memory_activity(
+                id INTEGER PRIMARY KEY REFERENCES long_memory(id) ON DELETE CASCADE,
+                priority TEXT DEFAULT 'normal', uses INTEGER DEFAULT 0, last_used INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS memory_by_key ON long_memory(scope,category,semantic_key,source_id);
+            CREATE TABLE IF NOT EXISTS fact_pending(id INTEGER PRIMARY KEY REFERENCES long_memory(id) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS fact_posting(term TEXT NOT NULL, id INTEGER REFERENCES long_memory(id) ON DELETE CASCADE,
+                PRIMARY KEY(term,id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS fact_by_id ON fact_posting(id);
+            CREATE TRIGGER IF NOT EXISTS fact_insert AFTER INSERT ON long_memory WHEN new.operation='set' BEGIN
+                INSERT OR IGNORE INTO fact_pending VALUES(new.id); END;
+            CREATE TRIGGER IF NOT EXISTS fact_edit AFTER UPDATE OF text,operation ON long_memory BEGIN
+                DELETE FROM fact_posting WHERE id=new.id;
+                INSERT OR IGNORE INTO fact_pending VALUES(new.id); END;
+            CREATE TRIGGER IF NOT EXISTS recall_insert AFTER INSERT ON messages WHEN new.state='complete'
+                AND EXISTS(SELECT 1 FROM chats WHERE id=new.chat_id AND temporary=0) BEGIN
+                INSERT OR IGNORE INTO recall_pending VALUES(new.id); END;
+            CREATE TRIGGER IF NOT EXISTS recall_change AFTER UPDATE OF text,state ON messages
+                WHEN (new.state='complete' OR old.state='complete') AND (new.text<>old.text OR new.state<>old.state)
+                AND EXISTS(SELECT 1 FROM chats WHERE id=new.chat_id AND temporary=0) BEGIN
+                DELETE FROM recall_posting WHERE id=new.id;
+                INSERT OR IGNORE INTO recall_pending VALUES(new.id);
+                DELETE FROM memory_processed WHERE message_id=new.id; END;
+            CREATE TRIGGER IF NOT EXISTS branch_append AFTER UPDATE OF active_leaf ON chats
+                WHEN new.temporary=0 AND new.active_leaf IS NOT old.active_leaf AND new.active_leaf IS NOT NULL
+                AND (SELECT parent_id FROM messages WHERE id=new.active_leaf) IS old.active_leaf BEGIN
+                INSERT OR IGNORE INTO memory_branch VALUES(new.active_leaf,new.id); END;
+            CREATE TRIGGER IF NOT EXISTS branch_switch AFTER UPDATE OF active_leaf ON chats
+                WHEN new.temporary=0 AND new.active_leaf IS NOT old.active_leaf AND (new.active_leaf IS NULL
+                OR (SELECT parent_id FROM messages WHERE id=new.active_leaf) IS NOT old.active_leaf) BEGIN
+                DELETE FROM memory_branch WHERE chat_id=new.id;
+                INSERT INTO memory_branch(id,chat_id) WITH RECURSIVE path(id) AS (
+                    SELECT new.active_leaf UNION SELECT m.parent_id FROM messages m JOIN path ON m.id=path.id WHERE m.chat_id=new.id
+                ) SELECT m.id,new.id FROM path JOIN messages m ON m.id=path.id WHERE m.chat_id=new.id; END;
+        ''')
+        for action, ref in [('insert', 'new'), ('update', 'new'), ('delete', 'old')]:
+            self.db.execute(f'''CREATE TRIGGER IF NOT EXISTS recall_voice_{action} AFTER {action} ON audio_parses BEGIN
+                DELETE FROM recall_posting WHERE id={ref}.message_id;
+                DELETE FROM memory_processed WHERE message_id={ref}.message_id;
+                INSERT OR IGNORE INTO recall_pending SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat_id
+                    WHERE m.id={ref}.message_id AND c.temporary=0; END''')
+        with self.db:
+            if not self.db.execute('SELECT 1 FROM recall_schema WHERE version=1').fetchone():
+                self.db.execute('BEGIN')
+                self.db.execute(BRANCHES + '''INSERT OR IGNORE INTO memory_branch SELECT a.id,a.chat_id
+                    FROM active a JOIN messages m ON m.id=a.id''')
+                self.db.execute('''INSERT OR IGNORE INTO recall_pending SELECT m.id FROM messages m JOIN chats c
+                    ON c.id=m.chat_id WHERE c.temporary=0 AND m.state='complete' ''')
+                self.db.execute('INSERT OR IGNORE INTO recall_schema VALUES(1)')
+            if not self.db.execute('SELECT 1 FROM recall_schema WHERE version=2').fetchone():
+                self.db.execute("INSERT OR IGNORE INTO fact_pending SELECT id FROM long_memory WHERE operation='set'")
+                self.db.execute('INSERT OR IGNORE INTO recall_schema VALUES(2)')
+
+    @staticmethod
+    def index_batch(db, limit=32):
+        from .memory import terms
+        if db.execute('SELECT 1 FROM fact_pending LIMIT 1').fetchone():
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                facts = db.execute('''SELECT l.id,l.semantic_key,l.text,l.operation FROM fact_pending p
+                    JOIN long_memory l ON l.id=p.id LIMIT ?''', (limit,)).fetchall()
+                for mid, key, text, operation in facts:
+                    if operation == 'set':
+                        db.executemany('INSERT OR IGNORE INTO fact_posting VALUES (?,?)',
+                                       ((word, mid) for word in terms(key + ' ' + text)))
+                    db.execute('DELETE FROM fact_pending WHERE id=?', (mid,))
+            if facts:
+                return len(facts)
+        # Tokenize outside the write transaction. Revalidate before committing a batch.
+        sql = '''SELECT m.id,coalesce(t.text,m.text),m.state FROM recall_pending p
+            JOIN messages m ON m.id=p.id LEFT JOIN audio_parses t ON t.message_id=m.id'''
+        batch = []
+        for mid, text, state in db.execute(sql + ' ORDER BY p.id DESC LIMIT ?', (limit,)):
+            batch.append((mid, text, state, set(terms(text)) if state == 'complete' else set()))
+        if batch:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                for mid, text, state, words in batch:
+                    row = db.execute(sql + ' WHERE p.id=?', (mid,)).fetchone()
+                    if not row or tuple(row) != (mid, text, state):
+                        continue
+                    db.executemany('INSERT OR IGNORE INTO recall_posting VALUES (?,?)', ((word, mid) for word in words))
+                    db.execute('DELETE FROM recall_pending WHERE id=?', (mid,))
+        return len(batch)
 
     def _migrate(self):
         additions = {
@@ -320,20 +418,19 @@ class History:
     def memory_jobs(self, limit=None, *, source_id=None):
         import hashlib
         jobs = []
-        rows = self.db.execute(ACTIVE_PATH + '''SELECT u.id,c.id,c.project_id,coalesce(t.text,u.text),p.fingerprint
+        rows = self.db.execute(ACTIVE_PATH + '''SELECT u.id,c.id,c.project_id,coalesce(t.text,u.text)
             FROM active a JOIN messages r ON r.id=a.id AND r.chat_id=a.chat_id
             JOIN messages u ON u.id=r.parent_id AND u.chat_id=r.chat_id JOIN chats c ON c.id=u.chat_id
             LEFT JOIN audio_parses t ON t.message_id=u.id LEFT JOIN memory_processed p ON p.message_id=u.id
-            WHERE r.role='assistant' AND r.state='complete' AND u.role='user' AND (? IS NULL OR u.id=?)
+            WHERE r.role='assistant' AND r.state='complete' AND u.role='user' AND p.message_id IS NULL AND (? IS NULL OR u.id=?)
             ORDER BY u.id DESC''', (source_id, source_id))
-        for mid, cid, project, text, done in rows:
+        for mid, cid, project, text in rows:
             if not text.strip() or text == '（语音消息）':
                 continue
             fingerprint = hashlib.sha256(text.encode()).hexdigest()
-            if done != fingerprint:
-                jobs.append(dict(source_id=mid, chat_id=cid, project_id=project, text=text, fingerprint=fingerprint))
-                if limit and len(jobs) >= limit:
-                    break
+            jobs.append(dict(source_id=mid, chat_id=cid, project_id=project, text=text, fingerprint=fingerprint))
+            if limit and len(jobs) >= limit:
+                break
         return jobs
 
     def apply_memory(self, job, facts):
@@ -343,9 +440,21 @@ class History:
         with self.db:
             self.db.execute('DELETE FROM long_memory WHERE source_id=?', (job['source_id'],))
             for fact in facts:
-                self.db.execute('''INSERT OR REPLACE INTO long_memory(source_id,category,semantic_key,text,operation,scope)
-                    VALUES (?,?,?,?,?,?)''', (job['source_id'], fact['category'], fact['key'], fact['text'], fact['operation'],
-                                            job['project_id'] if fact['category'] == 'project' else 0))
+                # AI may spell an existing semantic key with a different case or separator.
+                # Only reconcile unambiguous matches in the same category and project.
+                import re
+                key = fact['key'].strip().casefold()
+                scope = job['project_id'] if fact['category'] == 'project' else 0
+                aliases = self.db.execute('''SELECT DISTINCT l.semantic_key FROM long_memory l
+                    JOIN memory_branch b ON b.id=l.source_id WHERE l.category=? AND l.scope=?
+                    AND replace(replace(replace(lower(l.semantic_key),' ',''),'-',''),'_','')=? LIMIT 2''',
+                    (fact['category'], scope, re.sub(r'[ _-]', '', key))).fetchall()
+                if len(aliases) == 1:
+                    key = aliases[0][0]
+                mid = self.db.execute('''INSERT OR REPLACE INTO long_memory(source_id,category,semantic_key,text,operation,scope)
+                    VALUES (?,?,?,?,?,?)''', (job['source_id'], fact['category'], key, fact['text'], fact['operation'], scope)).lastrowid
+                self.db.execute('INSERT OR REPLACE INTO memory_activity(id,priority) VALUES (?,?)',
+                                (mid, fact.get('priority', 'normal')))
             self.db.execute('INSERT OR REPLACE INTO memory_processed VALUES (?,?)', (job['source_id'], job['fingerprint']))
         return True
 
@@ -354,48 +463,108 @@ class History:
             self.db.execute('UPDATE long_memory SET text=?,operation=? WHERE id=?',
                             (text.strip() if text else '', 'set' if text else 'forget', memory_id))
 
-    def superseded_sources(self):
+    def superseded_sources(self, candidates=None):
         """Avoid resurfacing an obsolete exchange through verbatim history search."""
-        latest, blocked = set(), set()
-        for row in self.db.execute(ACTIVE_PATH + '''SELECT l.* FROM long_memory l JOIN active a ON a.id=l.source_id
-                ORDER BY l.source_id DESC,l.id DESC'''):
-            key = (row['category'], row['semantic_key'], row['scope'])
-            if key in latest or row['operation'] == 'forget':
-                blocked.add(row['source_id'])
-            latest.add(key)
+        blocked = set()
+        ids = list(candidates) if candidates is not None else None
+        for start in range(0, len(ids) if ids is not None else 1, 400):
+            batch = ids[start:start + 400] if ids is not None else []
+            where = 'l.source_id IN (' + ','.join('?' for _ in batch) + ') AND ' if batch else ''
+            blocked.update(row[0] for row in self.db.execute('''SELECT l.source_id FROM long_memory l
+                JOIN memory_branch b ON b.id=l.source_id WHERE ''' + where + '''(l.operation='forget' OR EXISTS (
+                SELECT 1 FROM long_memory n JOIN memory_branch a ON a.id=n.source_id
+                WHERE n.scope=l.scope AND n.category=l.category AND n.semantic_key=l.semantic_key
+                AND n.source_id>l.source_id))''', batch))
         blocked.update(row[0] for row in self.db.execute("SELECT source_id FROM memories WHERE status='rejected' AND source_id IS NOT NULL"))
         return blocked
 
-    def long_memories(self, chat_id, query='', budget=3500, *, confirmed=True):
+    def touch_memories(self, items):
+        # Never reinforce a generic preference simply because it was always included.
+        with self.db:
+            for item in items:
+                if item['category'] == 'confirmed' or not item.get('relevant'):
+                    continue
+                self.db.execute('''INSERT OR IGNORE INTO memory_activity(id)
+                    SELECT id FROM long_memory WHERE id=? AND source_id=? AND operation='set' ''',
+                    (item['id'], item['source_id']))
+                self.db.execute('''UPDATE memory_activity SET uses=min(uses+1,100),last_used=strftime('%s','now')
+                    WHERE id=? AND id IN (SELECT id FROM long_memory WHERE source_id=? AND operation='set')''',
+                    (item['id'], item['source_id']))
+
+    def long_memories(self, chat_id, query='', budget=3500, *, confirmed=True, mode=None, before=None):
+        import time
+        import unicodedata
         from .memory import terms
+        from .context import estimate
         if self.is_temporary(chat_id):
             return []
         project = self.project(chat_id)
         project_id = project['id'] if project else -1
-        latest = {}
-        for row in self.db.execute(ACTIVE_PATH + '''SELECT l.* FROM long_memory l JOIN active a ON a.id=l.source_id
-                JOIN chats c ON c.id=a.chat_id WHERE l.scope=0 OR l.scope=c.project_id ORDER BY l.source_id,l.id'''):
-            if row['scope'] and row['scope'] != project_id:
-                continue
-            latest[(row['category'], row['semantic_key'], row['scope'])] = dict(row)
+        tokens = set(terms(query[:700]))
+        params = [project_id, before, before]
+        restriction = ''
+        if mode:
+            # Never resurrect an old matching version when the correction has different words.
+            restriction = " AND (v.priority='core'"
+            if mode != '轻量':
+                restriction += " OR (l.category='user' AND (v.uses>0 OR m.created>=datetime('now','-90 days'))) OR l.id IN (SELECT id FROM fact_pending)"
+                if mode in ('续接', '回溯', '整理'):
+                    restriction += " OR l.category='project'"
+                if mode == '整理':
+                    restriction += ' OR l.id IN (SELECT id FROM long_memory WHERE scope=0 AND source_id<? ORDER BY source_id DESC LIMIT 32)'
+                    params.append(before)
+                if tokens:
+                    restriction += ' OR l.id IN (SELECT id FROM fact_posting WHERE term IN (' + ','.join('?' for _ in tokens) + '))'
+                    params.extend(tokens)
+            restriction += ')'
+        values = []
         rejected = {item['text'] for item in self.memories('rejected')}
-        values = [dict(item, key=item['semantic_key']) for item in latest.values()
-                  if item['operation'] == 'set' and item['text'] not in rejected]
+        for row in self.db.execute('''SELECT l.*,coalesce(v.priority,'normal') AS priority,coalesce(v.uses,0) AS uses,
+                max(coalesce(v.last_used,0),cast(strftime('%s',m.created) AS INTEGER)) AS activity
+                FROM long_memory l JOIN memory_branch a ON a.id=l.source_id JOIN messages m ON m.id=a.id
+                JOIN chats c ON c.id=a.chat_id LEFT JOIN memory_activity v ON v.id=l.id
+                WHERE (l.scope=0 OR (l.scope=? AND l.scope=c.project_id)) AND (? IS NULL OR l.source_id<?)
+                ''' + restriction + ''' AND NOT EXISTS (SELECT 1 FROM long_memory n JOIN memory_branch b ON b.id=n.source_id
+                    JOIN chats nc ON nc.id=b.chat_id WHERE n.scope=l.scope AND n.category=l.category
+                    AND n.semantic_key=l.semantic_key AND n.source_id>l.source_id AND (n.scope=0 OR n.scope=nc.project_id)
+                    AND (? IS NULL OR n.source_id<?))''', (*params, before, before)):
+            if row['operation'] == 'set' and row['text'] not in rejected:
+                values.append(dict(row, key=row['semantic_key']))
         if confirmed:
-            values.extend(dict(item, category='confirmed', key='用户确认') for item in self.memories('accepted'))
-        tokens = set(terms(query))
+            values.extend(dict(item, category='confirmed', key='用户确认', priority='core', uses=0, activity=0)
+                for item in self.db.execute('''SELECT m.* FROM memories m LEFT JOIN memory_branch b ON b.id=m.source_id
+                    WHERE m.status='accepted' AND (m.source_id IS NULL OR b.id IS NOT NULL)'''))
+        now = time.time()
+        for item in values:
+            age = max(0, now - (item['activity'] or 0)) / 86400
+            item['layer'] = ('核心' if item['priority'] == 'core' else '归档' if age > 90 or
+                             (item['priority'] == 'archive' and not item['uses']) else
+                             '项目' if item['category'] == 'project' else '活跃')
+            hits = tokens.intersection(terms(item['key'] + ' ' + item['text'])) if tokens else set()
+            item['relevant'] = bool(hits)
+            item['score'] = sum(3 if t.isascii() else 1 for t in hits)
+            item['heat'] = (1 + min(6, item['uses'])) / (1 + age / 21)
         def rank(item):
-            hits = tokens & set(terms(item['key'] + ' ' + item['text']))
-            return (bool(hits), len(hits), item['category'] in ('confirmed', 'user'), item['source_id'] or 0)
+            return (item['score'], item['category'] == 'confirmed', item['layer'] == '核心',
+                    item['layer'] == '项目' and mode == '续接', item['heat'], item['source_id'] or 0)
         values.sort(key=rank, reverse=True)
         selected, size, seen = [], 0, set()
         for item in values:
-            normalized = ''.join(item['text'].lower().split())
-            if normalized in seen or size + len(item['text']) + len(item['key']) > budget:
+            if mode == '轻量' and item['layer'] != '核心':
+                continue
+            if mode and mode != '整理' and not item['relevant'] and (item['layer'] == '归档' or
+                    (item['category'] == 'fact' and item['layer'] != '核心') or
+                    (item['layer'] == '项目' and mode == '日常')):
+                continue
+            normalized = ''.join(unicodedata.normalize('NFKC', item['text']).casefold().split()).rstrip('。.!！')
+            cost = estimate(f"{item['category']} / {item['key']}: {item['text']}\n") if mode else len(item['text']) + len(item['key'])
+            if normalized in seen or size + cost > budget:
                 continue
             selected.append(item)
-            size += len(item['text']) + len(item['key'])
+            size += cost
             seen.add(normalized)
+            if mode and len(selected) >= {'轻量': 3, '日常': 8, '续接': 14, '回溯': 20}.get(mode, 20):
+                break
         return selected
 
     def project(self, chat_id):
@@ -503,7 +672,7 @@ class History:
         tokens = set(terms(query))
         if (not tokens and not recent) or self.is_temporary(chat_id):
             return []
-        path = {node['id'] for node in self.path(chat_id, leaf)}
+        path = self.branch_ids(chat_id, leaf)
         matches = []
         for row in self.db.execute('''SELECT p.source_id,p.title,p.text FROM progress_notes p
             JOIN messages m ON m.id=p.source_id WHERE m.chat_id=? ORDER BY p.source_id DESC''', (chat_id,)):
@@ -763,6 +932,14 @@ class History:
         row = self.db.execute('SELECT * FROM messages WHERE id=?', (message_id,)).fetchone()
         return dict(row) if row else None
 
+    def branch_ids(self, chat_id, leaf=None):
+        if leaf is None:
+            leaf = self.db.execute('SELECT active_leaf FROM chats WHERE id=?', (chat_id,)).fetchone()[0]
+        return {row[0] for row in self.db.execute('''WITH RECURSIVE path(id) AS (
+            SELECT id FROM messages WHERE chat_id=? AND id=? UNION
+            SELECT m.parent_id FROM messages m JOIN path p ON m.id=p.id WHERE m.chat_id=? AND m.parent_id IS NOT NULL
+            ) SELECT id FROM path''', (chat_id, leaf, chat_id))}
+
     def path(self, chat_id, leaf=None):
         if leaf is None:
             row = self.db.execute('SELECT active_leaf FROM chats WHERE id=?', (chat_id,)).fetchone()
@@ -805,8 +982,7 @@ class History:
     def append(self, chat_id, role, text, image=None, *, parent='active', state='complete', model='', provider='', lan_opencode=False,
                local_opencode=False):
         if parent == 'active':
-            path = self.path(chat_id)
-            parent = path[-1]['id'] if path else None
+            parent = self.db.execute('SELECT active_leaf FROM chats WHERE id=?', (chat_id,)).fetchone()[0]
         if parent is not None:
             ancestor = self.node(parent)
             if not ancestor or ancestor['chat_id'] != chat_id:
@@ -816,7 +992,7 @@ class History:
                 from .lan_opencode import valid_prompt
                 if role != 'user' or state != 'complete' or image is not None or self.is_temporary(chat_id) or not valid_prompt(text):
                     raise ValueError('只能在普通对话中提交纯文字 OpenCode 请求')
-            if role == "user" and not self.messages(chat_id):
+            if role == "user" and not self.db.execute('SELECT 1 FROM chats WHERE id=? AND active_leaf IS NOT NULL', (chat_id,)).fetchone():
                 self.db.execute("UPDATE chats SET title=? WHERE id=?", ((text or "图片对话")[:24], chat_id))
             message_id = self.db.execute('''INSERT INTO messages(chat_id,role,text,image,parent_id,state,model,provider)
                 VALUES (?,?,?,?,?,?,?,?)''', (chat_id, role, text, image, parent, state, model, provider)).lastrowid
@@ -887,7 +1063,8 @@ class History:
             AND EXISTS (SELECT 1 FROM summaries s WHERE s.chat_id=c.id)
             ORDER BY c.updated DESC,c.id DESC''', (chat_id, chat_id))
         for row in rows:
-            summary = self.summary(row['id'], self.path(row['id']))
+            summary = self.db.execute('''SELECT s.text FROM summaries s JOIN memory_branch b ON b.id=s.through_id
+                AND b.chat_id=s.chat_id WHERE s.chat_id=? ORDER BY s.id DESC LIMIT 1''', (row['id'],)).fetchone()
             if summary and summary['text'].strip():
                 score = len(keywords & set(terms(row['title'] + ' ' + summary['text'])))
                 if query is None or score >= 2:

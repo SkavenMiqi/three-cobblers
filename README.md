@@ -6,7 +6,7 @@
 
 **在手机上聊清思路，记住项目进度，把需要电脑的工作交给 OpenCode。**
 
-[下载 Android 版 v1.0.3](https://github.com/SkavenMiqi/three-cobblers/releases/download/v1.0.3/talkapp-1.0.3-arm64-v8a-debug.apk) · [快速上手](docs/quick-start.md) · [版本记录](https://github.com/SkavenMiqi/three-cobblers/releases)
+[下载 Android 版 v1.0.4](https://github.com/SkavenMiqi/three-cobblers/releases/download/v1.0.4/talkapp-1.0.4-arm64-v8a-debug.apk) · [快速上手](docs/quick-start.md) · [版本记录](https://github.com/SkavenMiqi/three-cobblers/releases)
 
 Android 8.0+ · ARM64 · 自选模型 · 电脑协作可选
 
@@ -26,7 +26,8 @@ TalkApp 会把近期对话、相关历史原文、已确认的记忆和项目步
 
 ## 手机上的日常助手
 
-- **长对话与个人记忆**：按当前分支回查原话，结合项目摘要和语音转写衔接追问。在「个人记忆」里可以查看、纠正、忘记或关闭记忆。历史检索可能漏掉细节，重要参数请核对原文。
+- **分层记忆**：手机空闲时为历史文字、语音转写和长期事实建立本地索引。AI 在后台整理偏好和项目事实，合并重复信息。旧记忆降低优先级，提到相关主题时仍可找回。可在「个人记忆」查看、纠正、忘记或关闭记忆。
+- **按需回忆**：日常闲聊少带历史，继续项目或追问过去的细节时再扩大检索范围。各档共用你设置的上下文预算。历史检索可能漏掉细节，重要参数请核对原文。
 - **项目进度**：给一段对话设定多个目标，拆成可勾选的步骤。直接说「第三步已完成，记下实测值」或「把已完成的步骤折叠起来」。
 - **文字、照片、语音和文件**：拍照提问，按住录音，或带着 PDF、Word 等资料讨论。支持 Markdown、表格、代码、示意图和电路图。
 - **联网与复核**：可让模型按需检索网页、阅读链接、查找图片。日常使用一个主模型，遇到重要问题再请另一个模型复核，或开启多模型会诊。

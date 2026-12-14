@@ -78,6 +78,8 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         Clock.schedule_once(lambda _: self.backups.run(), 5)
         Clock.schedule_once(lambda _: self.summarize_in_background(replace(self.config)) if not self.closed else None, 8)
         self.memory_event = Clock.schedule_interval(lambda _: self.summarize_in_background(replace(self.config)) if not self.closed else None, 120)
+        self.indexing = False
+        self.index_event = Clock.schedule_interval(self.build_recall_index, 4)
         Clock.schedule_once(self.restore_lan_auto_sync, 0)
         if platform == 'win':
             self.opencode_task_event = Clock.schedule_interval(lambda _: self.pump_lan_opencode(), 1)
@@ -320,6 +322,7 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.persist_draft()
         self.draft_event.cancel()
         self.closed = True
+        self.index_event.cancel()
         self.toast.close()
         appearance.unbind(font_scale=self.font_changed)
         if self.voice_session and self.voice_session.active:

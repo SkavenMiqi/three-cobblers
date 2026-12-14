@@ -283,7 +283,7 @@ class WorkspaceMixin:
     def restore_data(self, payload, passphrase):
         if self.lan_host or self.lan_sync_event or self.lan_sync_pending:
             return self.notice('请先停止局域网同步，再恢复备份')
-        if (self.busy or self.backups.lock.locked() or self.digest_inflight or self.history_summary_jobs
+        if (self.busy or self.indexing or self.backups.lock.locked() or self.digest_inflight or self.history_summary_jobs
                 or self.title_tasks or self.progress_jobs):
             return self.notice('当前有任务运行，请稍后再恢复')
         try:
@@ -455,7 +455,7 @@ class WorkspaceMixin:
             for item in visible:
                 card = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(4))
                 card.bind(minimum_height=card.setter('height'))
-                prefix = {'pending': '待确认', 'accepted': '已记住', 'automatic': '自动整理'}[item['status']]
+                prefix = {'pending': '待确认', 'accepted': '已记住', 'automatic': item.get('layer', '自动整理')}[item['status']]
                 text = label(prefix + ' · ' + item['text'], size_hint_y=None)
                 text.bind(texture_size=lambda w, size: setattr(w, 'height', size[1] + dp(14)))
                 card.add_widget(text)
