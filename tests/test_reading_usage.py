@@ -10,10 +10,89 @@ import httpx
 from talkapp.client import cached_input_tokens, stream_reply
 from talkapp.storage import Config, History
 from talkapp import web_tools
-from talkapp.reading import read_document, fetch_page, search_web, needs_search, select_passages
+from talkapp.text_settings import ReadingConfig
+from talkapp.reading import read_document, fetch_page, search_web, select_passages
 
 
 class ReadingUsageTests(unittest.TestCase):
+    def test_search_retry_reuses_recent_topic(self):
+        retry = '再搜一次，这次配套了工具'
+        rows = [('assistant', '先用 2N7000 做开关练习。', None),
+                ('user', '搜一下买哪种比较好', None),
+                ('assistant', '推荐 2N7000（TO-92）。', None), ('user', retry, None)]
+        query = web_tools.fallback_query(rows)
+        self.assertIn('2N7000', query)
+        self.assertIn('买哪种比较好', query)
+        self.assertNotIn('配套', query)
+
+    def test_exa_anonymous_stream_and_rate_limit_fallback(self):
+        url = 'https://www.ti.com/lit/ds/symlink/sn74hc164.pdf'
+
+        def handler(request):
+            self.assertEqual(request.url.host, 'mcp.exa.ai')
+            self.assertNotIn('authorization', request.headers)
+            self.assertEqual(json.loads(request.content)['params']['name'], 'web_search_exa')
+            result = {'content': [{'type': 'text', 'text': f'Title: Datasheet\nURL: {url}\nHighlights:\nData'}]}
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                                  text='event: message\ndata: ' + json.dumps({'id': 1, 'result': result}) + '\n\n')
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(web_tools.httpx, 'Client', return_value=client):
+            self.assertEqual(web_tools.search_configured({'query': 'SN74HC164'}, ReadingConfig()),
+                             [{'title': 'Datasheet', 'url': url, 'text': 'Data'}])
+        payload = {'result': {'_meta': {'ai.exa/rateLimited': True}}}
+        client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)))
+        with patch.object(web_tools.httpx, 'Client', return_value=client), \
+                patch.object(web_tools, 'search_parallel', return_value=[]), \
+                patch.object(web_tools, 'search', return_value=[]) as fallback:
+            self.assertEqual(web_tools.search_configured({'query': 'SN74HC164'}, ReadingConfig()), [])
+            fallback.assert_called_once_with({'query': 'SN74HC164'})
+
+    def test_exa_timeout_switches_to_parallel_and_stops_after_results(self):
+        url = 'https://www.ti.com/product/SN74HC164'
+
+        def handler(request):
+            self.assertEqual(request.url.host, 'search.parallel.ai')
+            self.assertNotIn('authorization', request.headers)
+            self.assertEqual(json.loads(request.content)['params']['arguments']['search_queries'], ['SN74HC164'])
+            result = {'results': [{'url': url, 'title': 'SN74HC164', 'excerpts': ['Official product page']}]}
+            return httpx.Response(200, json={'result': {'content': [{'type': 'text', 'text': json.dumps(result)}]}})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(web_tools, 'search_exa', side_effect=httpx.ReadTimeout('timeout')), \
+                patch.object(web_tools.httpx, 'Client', return_value=client), \
+                patch.object(web_tools, 'search_duckduckgo') as last:
+            result, = web_tools.search_configured({'query': 'SN74HC164'}, ReadingConfig())
+            self.assertEqual((result['url'], result['text']), (url, 'Official product page'))
+            last.assert_not_called()
+
+    def test_photo_links_with_and_without_tavily(self):
+        image_page = 'https://commons.wikimedia.org/wiki/File:74HC164_(DIP).jpg'
+        image_url = 'https://example.com/74HC164_(DIP).jpg'
+
+        def handler(request):
+            if request.method == 'GET':
+                self.assertEqual(request.url.host, 'commons.wikimedia.org')
+                self.assertNotIn('authorization', request.headers)
+                self.assertEqual(request.url.params['gsrsearch'], '74HC164')
+                return httpx.Response(200, json={'query': {'pages': [
+                    {'title': 'File:74HC164.jpg', 'imageinfo': [{'descriptionurl': image_page, 'mime': 'image/jpeg'}]},
+                ]}})
+            self.assertEqual(request.url.host, 'api.tavily.com')
+            self.assertTrue(json.loads(request.content)['include_images'])
+            return httpx.Response(200, json={'results': [], 'images': [
+                {'url': image_url}, {'url': image_url}, {'url': 'file:///bad'},
+            ]})
+
+        args = {'query': '74HC164', 'kind': 'images'}
+        for key, url, kind in [('', image_page, 'image_page'), ('example-key', image_url, 'image')]:
+            client = httpx.Client(transport=httpx.MockTransport(handler))
+            with patch('talkapp.reading.httpx.Client', return_value=client):
+                result, = web_tools.search_configured(args, ReadingConfig(search_key=key))
+                self.assertEqual((result['url'], result['kind']), (url, kind))
+        from talkapp.markdown_view import inline
+        self.assertIn(f'[ref={image_page}]', inline(f'[图片 1](<{image_page}>)'))
+
     def test_today_usage_excludes_other_days(self):
         history = History(':memory:')
         try:
@@ -101,9 +180,6 @@ class ReadingUsageTests(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(handler))
         with patch('talkapp.reading.httpx.Client', return_value=client):
             self.assertEqual(search_web('今天新闻', key='test')[0]['title'], '新闻')
-        self.assertTrue(needs_search('最新新闻', 'auto'))
-        self.assertFalse(needs_search('最新新闻', 'off'))
-        self.assertTrue(needs_search('你好', 'on'))
 
     def test_usage_reported_and_estimated_are_distinct(self):
         class Response(io.BytesIO):

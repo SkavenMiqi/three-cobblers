@@ -44,7 +44,8 @@ def inline(text):
     # Preserve escaped user markup: only our generated tags are interpreted.
     text = re.sub(r'\*\*(.+?)\*\*', r'[b]\1[/b]', text)
     text = re.sub(r'`([^`]+)`', r'[color=33ccff]\1[/color]', text)
-    text = re.sub(r'&bl;([^\n]+?)&br;\((https?://[^\s)]+)\)', r'[ref=\2][color=33ccff]\1[/color][/ref]', text)
+    text = re.sub(r'&bl;([^\n]+?)&br;\((?:<(https?://[^\s<>]+)>|(https?://[^\s)]+))\)',
+                  lambda match: f'[ref={match[2] or match[3]}][color=33ccff]{match[1]}[/color][/ref]', text)
     # Split out generated tags so only visible text is checked, never link targets.
     parts = re.split(r'(\[[^\]]*\])', text)
     for index in range(0, len(parts), 2):
@@ -152,7 +153,7 @@ class MarkdownView(BoxLayout):
                 rendered.append(inline(line))
         # Tables retain rows/columns as wrapped text; wide cells remain readable on phones.
         view = Label(text='\n'.join(rendered), markup=True, size_hint_y=None, halign='left', valign='top',
-                     color=theme.TEXT_PRIMARY, font_size=dp(15) * appearance.font_scale)
+                     color=theme.TEXT_PRIMARY, line_height=1.24, font_size=dp(15) * appearance.font_scale)
         view.bind(width=lambda w, width: setattr(w, 'text_size', (max(dp(20), width), None)),
                   texture_size=lambda w, size: setattr(w, 'height', size[1] + dp(8)))
         view.bind(on_ref_press=lambda _, url: webbrowser.open(url) if url.startswith(('https://', 'http://')) else None)

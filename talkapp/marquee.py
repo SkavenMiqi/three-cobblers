@@ -55,4 +55,34 @@ class MarqueeLabel(StencilView):
 
 
 class MarqueeButton(ButtonBehavior, MarqueeLabel):
-    pass
+    fraction = NumericProperty(0)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        from kivy.graphics import Color, Rectangle
+        from . import theme
+        with self.canvas:
+            self.tint = Color(*theme.VFD_CYAN[:3], 0)
+            self.face = Rectangle()
+            Color(*theme.LED_GREEN)
+            self.fill = Rectangle()
+        self.bind(pos=self._paint, size=self._paint, fraction=self._paint, state=self._paint)
+        self._paint()
+
+    def _paint(self, *_):
+        self.tint.a = .12 if self.state == 'down' else 0
+        self.face.pos, self.face.size = self.pos, self.size
+        self.fill.pos = self.pos
+        self.fill.size = self.width * self.fraction, dp(1.5)
+
+    def set_progress(self, done, total):
+        from utils.appearance import state
+        value = done / total if total else 0
+        if value == getattr(self, '_target', None):
+            return
+        self._target = value
+        Animation.cancel_all(self, 'fraction')
+        if state.enhanced and total:
+            Animation(fraction=value, duration=.24, t='out_cubic').start(self)
+        else:
+            self.fraction = value

@@ -32,8 +32,37 @@ def open_harness(view):
         guide.add_widget(item)
         return item
 
-    paragraph('1. 首次连接，请让电脑上的 Harness 通过安卓无线调试连上手机，直接读取首次连接清单。手机也附带了轻量后台，电脑可直接提取，不用你复制清单或安装 PC 版 TalkApp。')
+    paragraph('1. 换电脑或更新插件？电脑与手机连同一 Wi-Fi，点下方按钮，把地址告诉电脑上的 OpenCode。首次安装无需预装插件或开启无线调试。')
+    sharing = []
+    def stop_share(*_):
+        if sharing:
+            sharing.pop()()
+        download.text = '下载电脑迷你包 / 更新插件'
+        address.text = ''
+        address.height = 0
+
+    def start_share():
+        from .harness_setup import share_bundle, VERSION
+        from .lan_pairing import local_address
+        if sharing:
+            return stop_share()
+        try:
+            url, digest, close = share_bundle(root.parent, local_address())
+        except (ValueError, OSError):
+            return view.notice('无法分享迷你包，请确认已连接 Wi-Fi 且安装包完整。')
+        sharing.append(close)
+        download.text = '停止分享 · 5 分钟后自动关闭'
+        address.text = (f'在电脑 OpenCode 中说：\n从 {url} 下载并安装 TalkApp 迷你包，连接手机。\n'
+                        f'版本 {VERSION} · SHA-256\n' + '\n'.join(digest[i:i+24] for i in range(0, 64, 24)))
+        Clock.schedule_once(lambda _: stop_share() if sharing == [close] else None, 300)
+
+    download = button('下载电脑迷你包 / 更新插件', start_share, size_hint_y=None, height=dp(42))
+    guide.add_widget(download)
+    address = paragraph('')
+    popup.bind(on_dismiss=stop_share)
     paragraph('2. 电脑显示配对二维码后，点「扫码连接」。扫码后手机会自动发送协作清单，后台自行适配。显示「自动配置完成」后，可关闭无线调试，回到原对话继续聊天。')
+    paragraph('3. 迷你包包含插件、接管工具和回执工具。在电脑会话说「连接手机」即可接管后续任务。说「让手机看一下刚做的工作」可发送回执。')
+    paragraph('4. 普通对话中发送「让电脑端运行项目测试，告诉我结果」即可派单。发送「电脑任务进度」可查结果。任务在电脑后台绑定的工程目录执行，停止等待不会中止电脑任务。')
     details = paragraph('电脑端读取命令（当前调试版）：\n' + ADB_READ + '\n\n' + FIRST_SETUP)
     details.opacity = 0
     guide.remove_widget(details)
@@ -49,6 +78,9 @@ def open_harness(view):
 
     detail_button = button('查看首次配置清单', toggle_details, size_hint_y=None, height=dp(40))
     guide.add_widget(detail_button)
+    if peer.is_file():
+        guide.add_widget(button('当前会话收件箱', lambda: (popup.dismiss(), view.open_harness_inbox()),
+                                size_hint_y=None, height=dp(44)))
     status = paragraph('请先按上面的步骤准备，再扫码。' if not peer.is_file() else '正在检查已配对的电脑…')
     pending = False
 
@@ -82,8 +114,9 @@ def open_harness(view):
 
     def refresh(*_):
         if not pending and popup.parent and peer.is_file():
+            updates = []
             def ready(_):
-                status.text = '已连接 · 自动配置完成，可以回到原对话继续聊天。'
+                status.text = '已连接 · ' + (updates[0] if updates else '自动配置完成，可以回到原对话继续聊天。')
                 status.color = theme.LED_GREEN
                 view.set_harness_status(True)
                 view.harness_observe_ack = None
@@ -96,7 +129,7 @@ def open_harness(view):
                 status.color = theme.TEXT_MUTED if missing else theme.DANGER
 
             status.text = '正在把协作清单发给 Harness 并检查配置…'
-            work(lambda: harness_lan.configure(root), ready, unready)
+            work(lambda: harness_lan.configure(root, updates=updates), ready, unready)
 
     def scan_code():
         if pending or not view.android:

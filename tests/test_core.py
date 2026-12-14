@@ -6,13 +6,34 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from talkapp.client import image_data, messages_for_api, stream_reply
 from talkapp.storage import Config, History
 
 
 class CoreTests(unittest.TestCase):
+    def test_opencode_go_403_shows_provider_reason_without_key(self):
+        config = Config(api_key='test-key', api_base_url='https://opencode.ai/zen/go', model='deepseek-v4.1-flash')
+        body = b'{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required for test-key."}}'
+        error = HTTPError(config.api_base_url, 403, 'Forbidden', {}, io.BytesIO(body))
+        with patch('urllib.request.urlopen', side_effect=error):
+            with self.assertRaisesRegex(ValueError, 'OpenCode Go subscription required') as caught:
+                stream_reply(config, [('user', 'hi', None)], lambda _: None, threading.Event())
+        self.assertNotIn(config.api_key, str(caught.exception))
+
+    def test_legacy_opencode_go_chat_uses_new_url_and_session(self):
+        class Response(io.BytesIO):
+            headers = {'Content-Type': 'text/event-stream'}
+
+        config = Config(api_key='test', api_base_url='https://opencode.ai/zen/go', model='mimo-v2.6-flash')
+        with patch('urllib.request.urlopen', return_value=Response(b'data: [DONE]\n')) as send:
+            stream_reply(config, [('user', 'hi', None)], lambda _: None, threading.Event(), session_id='ses_test')
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, 'https://opencode.ai/inference/go/openai/v1/chat/completions')
+        self.assertEqual(request.get_header('X-opencode-session'), 'ses_test')
+        self.assertEqual(request.get_header('User-agent'), 'TalkApp/1.0')
+
     def test_mimo_transcription_disables_reasoning(self):
         class Response(io.BytesIO):
             headers = {'Content-Type': 'text/event-stream'}

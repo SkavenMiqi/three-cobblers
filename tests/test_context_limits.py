@@ -215,6 +215,21 @@ class ContextLimitTests(unittest.TestCase):
         self.assertEqual(sum(p['type'] == 'image_url' for p in outgoing[-1]['content']), 4)
         self.assertEqual(interactive_config(replace(config, model_context_limit=48000)).context_tokens, 48000)
 
+    def test_tool_follow_up_can_reduce_output_reserve_without_changing_settings(self):
+        from talkapp.context import prepare_tool_round
+        config = Config(context_tokens=4000, max_output_tokens=2200)
+        messages = [{'role': 'system', 'content': '背景' * 350}, {'role': 'user', 'content': '当前问题'},
+                    {'role': 'assistant', 'content': '检索说明' * 33, 'tool_calls': [{'id': 'web'}]},
+                    {'role': 'tool', 'tool_call_id': 'web', 'content': '结果' * 10}]
+        request_budget(config, messages[:2])
+        with self.assertRaisesRegex(ValueError, '超出上下文预算'):
+            fit_tool_round(config, messages, None)
+        used_config, wire = prepare_tool_round(config, messages, None)
+        self.assertEqual(used_config.max_output_tokens, 512)
+        self.assertEqual(config.max_output_tokens, 2200)
+        self.assertEqual(wire, messages)
+        request_budget(used_config, wire)
+
     def test_large_history_compaction_keeps_each_batch_bounded(self):
         config = Config(api_key='test', context_tokens=400000, model_context_limit=400000)
         path = [{'id': i, 'role': 'user' if i % 2 else 'assistant', 'state': 'complete', 'text': '甲' * 4000}

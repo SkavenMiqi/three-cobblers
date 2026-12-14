@@ -39,7 +39,7 @@ class BootOverlay(FloatLayout):
         panel.add_widget(self.lines)
         self.progress = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(5))
         panel.add_widget(self.progress)
-        panel.add_widget(Label(text='BLACK TITANIUM  ·  BUILD 0.2', color=theme.TEXT_MUTED,
+        panel.add_widget(Label(text='B L A C K   T I T A N I U M', color=theme.TEXT_MUTED,
                                font_size=dp(9), size_hint_y=None, height=dp(16)))
         self.add_widget(panel)
         panel.opacity = 0
@@ -54,27 +54,26 @@ class BootOverlay(FloatLayout):
         self.scan_event = Clock.schedule_interval(self.sweep, 1 / 60)
 
     def ignite(self, *_):
-        sequence = (Animation(opacity=.85, duration=.07) + Animation(opacity=.15, duration=.04) +
-                    Animation(opacity=1, duration=.12))
-        sequence.start(self.emblem)
+        Animation(opacity=1, duration=.32, t='out_cubic').start(self.emblem)
 
     def draw_scan(self, *_):
         self.scan.pos = (self.x, self.y + self.height * self.scan_position)
         self.scan.size = (self.width, dp(2))
 
     def sweep(self, dt):
-        self.scan_position = (self.scan_position + dt * 1.3) % 1
-        self.scan_color.a = .22
+        self.scan_position = min(1, self.scan_position + dt * 1.3)
+        self.scan_color.a = .10 * (1 - self.scan_position)
         self.draw_scan()
 
     def stage(self, value, text):
-        self.lines.text += '\n' + text
-        Animation(value=value, duration=.1).start(self.progress)
+        self.lines.text = text
+        Animation.cancel_all(self.progress, 'value')
+        Animation(value=value, duration=.13, t='out_quad').start(self.progress)
 
     def finish(self, *_):
         self.scan_event.cancel()
         self.scan_color.a = 0
-        Animation(height=dp(370), opacity=0, duration=.16, t='in_quad').start(self.panel)
+        Animation(opacity=0, duration=.16, t='in_quad').start(self.panel)
         animation = Animation(opacity=0, duration=.18)
         animation.bind(on_complete=self.cleanup)
         animation.start(self)

@@ -36,6 +36,28 @@ def button(text, callback, accent=False, tone=None, **kwargs):
     return item
 
 
+def microphone_icon(control):
+    """A line microphone in standby; the recording dot replaces it on hold."""
+    from kivy.graphics import Color, Line
+    with control.canvas.after:
+        ink = Color(*CYAN)
+        capsule = Line(width=dp(.95))
+        cradle = Line(width=dp(.95))
+        stem = Line(width=dp(.95))
+        foot = Line(width=dp(.95))
+
+    def place(*_):
+        ink.a = 0 if control.text else 1
+        x, y = control.center
+        capsule.rounded_rectangle = (x - dp(3.5), y - dp(3), dp(7), dp(13), dp(3.5))
+        cradle.circle = (x, y + dp(.5), dp(7), 90, 270)
+        stem.points = (x, y - dp(6.5), x, y - dp(10))
+        foot.points = (x - dp(3), y - dp(10), x + dp(3), y - dp(10))
+
+    control.bind(center=place, text=place)
+    place()
+
+
 class LedMeter(Widget):
     """Segmented LED bar: lit segments are completed steps, dark ones remain."""
 
@@ -53,13 +75,20 @@ class LedMeter(Widget):
         if self.total <= 0:
             return
         count = min(self.total, 20)
-        lit = round(count * self.done / self.total)
+        filled = count * self.done / self.total
         gap = dp(2)
         width = max(1, (self.width - gap * (count - 1)) / count)
         with self.canvas:
+            Color(*theme.METAL_DARK)
             for index in range(count):
-                Color(*(theme.LED_GREEN if index < lit else theme.METAL_DARK))
                 Rectangle(pos=(self.x + index * (width + gap), self.y), size=(width, self.height))
+            Color(1, 1, 1, 1)
+            lens = fx.gradient_texture((.55, 1, .76, 1), theme.LED_GREEN)
+            for index in range(count):
+                if index >= filled:
+                    break
+                Rectangle(pos=(self.x + index * (width + gap), self.y),
+                          size=(width * min(1, filled - index), self.height), texture=lens)
 
 
 class Toast(Label):
@@ -92,15 +121,16 @@ class Toast(Label):
         if anchor is not None and anchor.get_root_window() is not None:
             bottom = anchor.to_window(anchor.x, anchor.top)[1] + dp(8)
         self.center_x = Window.width / 2
-        self.y = min(bottom, Window.height - self.height - dp(8))
-        Animation.cancel_all(self, 'opacity')
-        Animation(opacity=1, duration=.15).start(self)
+        target = min(bottom, Window.height - self.height - dp(8))
+        Animation.cancel_all(self, 'opacity', 'y')
+        self.y = target - (dp(8) if appearance.enhanced and self.opacity < .5 else 0)
+        Animation(opacity=1, y=target, duration=.18, t='out_cubic').start(self)
         if self._hide is not None:
             self._hide.cancel()
         self._hide = Clock.schedule_once(self._fade, min(5, 2.6 + .04 * len(text)))
 
     def _fade(self, *_):
-        fade = Animation(opacity=0, duration=.3)
+        fade = Animation(opacity=0, duration=.2, t='in_quad')
         fade.bind(on_complete=self._detach)
         fade.start(self)
 
@@ -147,8 +177,12 @@ class EmptyState(BoxLayout):
                       texture_size=lambda w, size: setattr(w, 'height', size[1] + dp(4)))
             return item
 
-        self.add_widget(line('STANDBY', theme.VFD_ORANGE, 11))
-        self.add_widget(line('今天想聊点什么？', TEXT, 18))
+        from pathlib import Path
+        from kivy.uix.image import Image
+        emblem = Path(__file__).resolve().parents[1] / 'assets/brand/badge.png'
+        self.add_widget(Image(source=str(emblem), size_hint_y=None, height=dp(60)))
+        self.add_widget(line('S T A N D B Y', theme.VFD_ORANGE, 11))
+        self.add_widget(line('今天想聊点什么？', TEXT, 20))
         self.add_widget(line('可以分享日常、提问，或发送一张图片。', theme.TEXT_SECONDARY, 13))
         if not configured:
             self.add_widget(line('首次使用：工作台 → 设置与数据 → 模型接口与外观，填写 API', theme.VFD_ORANGE, 12))
@@ -156,6 +190,16 @@ class EmptyState(BoxLayout):
         if shortcuts.parent is not None:
             shortcuts.parent.remove_widget(shortcuts)
         self.add_widget(shortcuts)
+        self.bind(width=self._fit_shortcuts)
+        self._fit_shortcuts()
+
+    def _fit_shortcuts(self, *_):
+        if not self.children or not isinstance(self.children[0], BoxLayout):
+            return  # Shortcut row has moved to the next empty conversation.
+        shortcuts = self.children[0]
+        stacked = self.width < dp(232) * appearance.font_scale + dp(40)
+        shortcuts.orientation = 'vertical' if stacked else 'horizontal'
+        shortcuts.height = dp(148 if stacked else 48)
 
 
 def label(text, **kwargs):

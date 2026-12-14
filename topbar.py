@@ -7,6 +7,10 @@ from kivy.uix.image import Image
 from kivy.uix.label import Label
 from kivy.uix.widget import Widget
 from kivy.clock import Clock
+from kivy.animation import Animation
+from kivy.properties import NumericProperty
+from utils import fx
+from utils.appearance import state as appearance
 from kivy.graphics import Color, Rectangle, Line
 from kivy.metrics import dp
 from config import theme
@@ -47,6 +51,7 @@ class HamburgerButton(Button):
 
 
 class OutputModeSlider(Widget):
+    level = NumericProperty(DEFAULT_MODE)
     COLORS = (theme.VFD_BLUE, theme.LED_GREEN, theme.VFD_ORANGE, (.78, .55, 1, 1))
 
     def __init__(self, status_label, **kwargs):
@@ -62,13 +67,20 @@ class OutputModeSlider(Widget):
             self._segments = []
             for _ in MODES:
                 self._segments.append((Color(*theme.METAL_DARK), Rectangle()))
-        self.bind(pos=self._draw, size=self._draw)
+        self.bind(pos=self._draw, size=self._draw, level=self._draw)
         self.set_mode(DEFAULT_MODE)
 
     def set_mode(self, mode):
+        changed = self.mode != mode
         self.mode = mode
         self.status_label.text = MODES[mode][0]
         self.status_label.color = self.COLORS[mode]
+        if changed:
+            Animation.cancel_all(self, 'level')
+            if self.parent and appearance.enhanced:
+                Animation(level=mode, duration=.16, t='out_cubic').start(self)
+            else:
+                self.level = mode
         self._draw()
 
     def _select_at(self, x):
@@ -109,7 +121,8 @@ class OutputModeSlider(Widget):
         x = self.x + dp(3)
         y = self.y + dp(3)
         for index, (color, rect) in enumerate(self._segments):
-            color.rgba = self.COLORS[self.mode] if index <= self.mode else theme.METAL_DARK
+            fraction = max(0, min(1, self.level + 1 - index))
+            color.rgba = [a + (b - a) * fraction for a, b in zip(theme.METAL_DARK, self.COLORS[self.mode])]
             rect.pos = (x, y)
             rect.size = (segment_w, segment_h)
             x += segment_w + gap
@@ -126,7 +139,7 @@ class SystemBus(BoxLayout):
             Color(*theme.PANEL)
             self._bg = Rectangle(pos=self.pos, size=self.size)
             Color(*theme.METAL)
-            self._border = Line(rectangle=(*self.pos, *self.size), width=dp(0.8))
+            self._border = Line(rectangle=(*self.pos, *self.size), width=dp(.55))
             Color(*theme.GLASS_HIGHLIGHT)
             self._highlight = Rectangle(pos=self.pos, size=(self.width, dp(1)))
         self.bind(pos=self._draw_frame, size=self._draw_frame)
@@ -146,7 +159,7 @@ class SystemBus(BoxLayout):
         rails = BoxLayout(size_hint_y=None, height=dp(11), spacing=dp(3))
         for label_text, color, breathe in (
                 ("LNK", theme.VFD_BLUE, False),
-                ("AI", theme.VFD_ORANGE, True),
+                ("AI", theme.VFD_ORANGE, False),
                 ("SYN", theme.LED_GREEN, False)):
             rail = BoxLayout(spacing=dp(2))
             label = Label(text=label_text, color=theme.TEXT_MUTED, font_size=dp(9),
@@ -221,7 +234,7 @@ class ChannelDisplay(BoxLayout):
             Color(*theme.DISPLAY_GLASS)
             self._bg = Rectangle(pos=self.pos, size=self.size)
             Color(*theme.METAL)
-            self._border = Line(rectangle=(*self.pos, *self.size), width=dp(0.8))
+            self._border = Line(rectangle=(*self.pos, *self.size), width=dp(.55))
             Color(*theme.VFD_ORANGE_DIM)
             self._channel = Rectangle(pos=self.pos, size=(dp(2), self.height))
             Color(*theme.GLASS_HIGHLIGHT)
@@ -338,7 +351,6 @@ class TopBar(BoxLayout):
         self.add_widget(self._system_bus)
         self.bind(width=self._resize_modules)
         self._resize_modules()
-        from utils import fx
         fx.surface(self, 'panel', theme.VFD_BLUE, cut=6)
 
     def _resize_modules(self, *_):

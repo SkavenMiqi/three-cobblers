@@ -8,7 +8,7 @@ from kivy.uix.modalview import ModalView
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.gridlayout import GridLayout
 from kivy.metrics import dp
-from kivy.graphics import Color, Rectangle, Line
+from utils import fx
 from config import theme
 from talkapp.storage import Config as LLMConfig
 import llm_client
@@ -16,25 +16,14 @@ import sounds
 from utils.appearance import state as appearance
 from kivy.clock import Clock
 from kivy.utils import escape_markup
+from .client import OPENCODE_GO_BASE, provider_base, stream_reply
 
 # 供应商预设：name -> {"base":..., "models":[...]}；None 表示自定义
-# OpenCode 是聚合端点，已包含 minimax/kimi/glm/deepseek/qwen/mimo 全家
-_OPENCODE_BASE = "https://opencode.ai/zen/go"
 PROVIDERS = {
     "DeepSeek": {"base": "https://api.deepseek.com",
                  "models": ["deepseek-v4-flash", "deepseek-v4-pro"]},
-    "OpenCode": {"base": _OPENCODE_BASE, "models": [
-        "mimo-v2-omni", "mimo-v2-pro", "mimo-v2.5-pro", "mimo-v2.5",
-        "glm-5.2", "glm-5.1", "glm-5",
-        "deepseek-v4-pro", "deepseek-v4-flash",
-        "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5",
-        "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus",
-        "minimax-m3", "minimax-m2.7", "minimax-m2.5",
-        "hy3-preview",
-    ]},
-    "MiMo": {"base": _OPENCODE_BASE, "models": [
-        "mimo-v2-omni", "mimo-v2-pro", "mimo-v2.5-pro", "mimo-v2.5",
-    ]},
+    "OpenCode": {"base": OPENCODE_GO_BASE, "models": []},
+    "MiMo": {"base": OPENCODE_GO_BASE, "models": []},
     "MiMo直连": {"base": "https://api.xiaomimimo.com/v1",
                  "models": ["mimo-v2.5-pro", "mimo-v2.5"],
                  "labels": {"mimo-v2.5-pro": "mimo-v2.5-pro [仅文本]",
@@ -65,19 +54,9 @@ class AISettingsPopup(ModalView):
 
     def _build_ui(self):
         root = BoxLayout(orientation="vertical")
-        with root.canvas.before:
-            Color(*theme.CHASSIS)
-            self._bg = Rectangle(pos=root.pos, size=root.size)
-            Color(*theme.METAL_LIGHT)
-            self._line = Line(rectangle=(*root.pos, *root.size), width=dp(1))
-        root.bind(
-            pos=lambda _, p: (setattr(self._bg, "pos", p),
-                               setattr(self._line, "rectangle",
-                                       (p[0], p[1], root.width, root.height))),
-            size=lambda _, s: (setattr(self._bg, "size", s),
-                               setattr(self._line, "rectangle",
-                                       (root.x, root.y, s[0], s[1]))),
-        )
+        self.overlay_color = theme.OVERLAY
+        self.background_color = theme.PANEL
+        fx.surface(root, 'panel', theme.VFD_CYAN, cut=8, bg=theme.PANEL)
         root.padding = [dp(14), dp(12)]
         root.spacing = dp(8)
 
@@ -99,8 +78,7 @@ class AISettingsPopup(ModalView):
         root.add_widget(theme_title)
         theme_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
         self._theme_buttons = {}
-        for name, caption in (('classic', '经典黑钛 · 上一版'),
-                              ('enhanced', '增强黑钛 · 新版')):
+        for name, caption in (('classic', '经典黑钛'), ('enhanced', '增强黑钛')):
             button = Button(text=caption, font_size=dp(12), background_normal='')
             button.bind(on_release=lambda _, value=name: self._select_theme(value))
             self._theme_buttons[name] = button
@@ -144,7 +122,7 @@ class AISettingsPopup(ModalView):
         form.add_widget(self._model_box)
         self._sys = self._field("System Prompt", self._cfg.system_prompt,
                                 multiline=True, height=dp(90),
-                                hint="你是一个健身助手...")
+                                hint="设置助手的风格和回答偏好…")
         form.add_widget(self._sys)
         scroll.add_widget(form)
         root.add_widget(scroll)
@@ -153,7 +131,9 @@ class AISettingsPopup(ModalView):
         self._status = Label(text="", color=theme.TEXT_MUTED, font_size=dp(11),
                              halign="left", valign="middle", size_hint_y=None,
                              height=dp(36), markup=True)
-        self._status.bind(size=self._status.setter("text_size"))
+        self._status.bind(width=lambda label, width: setattr(label, 'text_size', (width, None)),
+                          texture_size=lambda label, size: setattr(label, 'height', max(dp(36), size[1])))
+        self._status.text_size = (self._status.width, None)
         root.add_widget(self._status)
 
         btn_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(10))
@@ -218,7 +198,7 @@ class AISettingsPopup(ModalView):
         return box, {}, self._cfg.model
 
     def _init_model_for_current(self):
-        base = self._cfg.api_base_url.rstrip("/")
+        base = provider_base(self._cfg.api_base_url)
         prov = "自定义"
         for name, info in PROVIDERS.items():
             if info and info["base"].rstrip("/") == base:
@@ -295,7 +275,8 @@ class AISettingsPopup(ModalView):
         if draft:
             key, base, model = draft
         elif info:
-            stored = next((item for item in LLMConfig.profiles() if item['api_base_url'].rstrip('/') == info['base'].rstrip('/')), None)
+            stored = next((item for item in LLMConfig.profiles()
+                           if provider_base(item['api_base_url']) == info['base']), None)
             key, base, model = ((stored['api_key'], stored['api_base_url'], stored['model']) if stored else
                                 ('', info['base'], next(iter(info['models']), '')))
         else:
@@ -326,7 +307,7 @@ class AISettingsPopup(ModalView):
         self._fetch_btn.disabled = True
         self._fetch_btn.text = '读取中…'
         from urllib.parse import urlparse
-        prefix = base.removesuffix('/chat/completions')
+        prefix = provider_base(base)
         url = prefix + ('/v1/models' if not urlparse(prefix).path else '/models')
 
         def finish(models, error):
@@ -334,6 +315,10 @@ class AISettingsPopup(ModalView):
                 return
             self._fetch_btn.disabled = False
             self._fetch_btn.text = '读取服务商模型列表'
+            if (base != self._base.children[0].text.strip().rstrip('/')
+                    or key != self._key.children[0].text.strip()):
+                self._status.text = '地址或 Key 已更改，请重新读取模型列表'
+                return
             if error:
                 self._status.text = error
             else:
@@ -343,11 +328,12 @@ class AISettingsPopup(ModalView):
         def worker():
             try:
                 with httpx.Client(timeout=20, follow_redirects=False) as client:
-                    response = client.get(url, headers=llm_client._build_headers(key, base))
+                    response = client.get(url, headers=llm_client._build_headers(key, prefix) if key else {})
                     response.raise_for_status()
                     rows = response.json().get('data', [])
                 models = sorted({row['id'] for row in rows
-                    if isinstance(row, dict) and isinstance(row.get('id'), str)})[:200]
+                    if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'].strip()
+                    and (prefix != OPENCODE_GO_BASE or row.get('type', 'chat') == 'chat')})[:200]
                 Clock.schedule_once(lambda dt: finish(models, None))
             except Exception:
                 Clock.schedule_once(lambda dt: finish([], '无法读取模型列表，请检查地址和 Key，或手填模型 ID'))
@@ -377,20 +363,27 @@ class AISettingsPopup(ModalView):
 
         def worker():
             try:
-                c = llm_client.LLMClient(
-                    api_key=config[0], api_base_url=config[1],
-                    model=config[2], temperature=0.3, max_tokens=16,
-                    max_retries=1, timeout=30.0,
-                )
-                try:
-                    txt = c.chat_text([{"role": "user", "content": "回复 ok"}])
-                finally:
-                    c.close()
+                if provider_base(config[1]) == OPENCODE_GO_BASE:
+                    cfg = LLMConfig(api_key=config[0], api_base_url=config[1], model=config[2],
+                                    max_output_tokens=512)
+                    txt = stream_reply(cfg, [('user', '回复 ok', None)], lambda _: None, threading.Event())
+                    if not txt.strip():
+                        raise ValueError('模型未返回文字')
+                else:
+                    c = llm_client.LLMClient(
+                        api_key=config[0], api_base_url=config[1],
+                        model=config[2], temperature=0.3, max_tokens=16,
+                        max_retries=1, timeout=30.0,
+                    )
+                    try:
+                        txt = c.chat_text([{"role": "user", "content": "回复 ok"}])
+                    finally:
+                        c.close()
                 msg_ok = txt[:30]
                 Clock.schedule_once(
                     lambda dt: self._set_status(True, msg_ok) if request_id == self._test_request else None, 0)
             except Exception as e:
-                msg_err = str(e)[:120]
+                msg_err = str(e)[:260]
 
                 Clock.schedule_once(
                     lambda dt: self._set_status(False, msg_err) if request_id == self._test_request else None, 0)

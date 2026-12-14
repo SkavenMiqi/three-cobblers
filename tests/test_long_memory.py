@@ -44,6 +44,27 @@ class LongMemoryTests(unittest.TestCase):
         self.h.select(user)
         self.assertEqual(self.h.long_memories(chat)[0]['text'], '喜欢简洁')
 
+    def test_backfill_cannot_resurrect_an_older_correction_or_forgotten_source(self):
+        from talkapp.memory import retrieve
+        _, _, first = self.turn('我的仪表是 UT139C')
+        _, _, last = self.turn('我的仪表改成 UT61E')
+        self.assertEqual(self.h.memory_jobs(limit=1), [last])
+        self.h.apply_memory(last, [self.fact('仪表 UT61E', key='meter')])
+        self.h.apply_memory(first, [self.fact('仪表 UT139C', key='meter')])
+        current = self.h.create()
+        self.assertFalse(retrieve(self.h, 'UT139C', current))
+        self.assertTrue(retrieve(self.h, 'UT61E', current))
+        item, = self.h.long_memories(current)
+        self.h.edit_long_memory(item['id'], None)
+        self.assertFalse(retrieve(self.h, 'UT61E', current))
+        self.assertFalse(self.h.long_memories(current))
+
+    def test_budget_prioritizes_relevant_project_over_unrelated_profile(self):
+        chat, _, job = self.turn('项目电源用 5V，我喜欢简洁回答')
+        self.h.apply_memory(job, [self.fact('喜欢简洁回答', key='style'),
+                                  self.fact('电源用 5V', key='v', category='project')])
+        self.assertEqual(self.h.long_memories(chat, '电源', budget=12)[0]['key'], 'v')
+
     def test_project_facts_scoped_user_profile_global(self):
         chat, _, job = self.turn('我在做项目A，喜欢例子')
         self.h.apply_memory(job, [self.fact('项目A使用Python', category='project', key='language'),

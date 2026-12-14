@@ -1,7 +1,7 @@
 import unittest
 
 from talkapp.storage import History
-from talkapp.memory import retrieve, supplement, parse_candidates
+from talkapp.memory import retrieve, supplement, parse_candidates, recall_query, recall_variants
 
 
 class MemoryTests(unittest.TestCase):
@@ -36,6 +36,45 @@ class MemoryTests(unittest.TestCase):
     def test_abandoned_branches_are_not_retrieved(self):
         self.h.append(self.old, 'user', '周末去公园散步', parent=None)
         self.assertEqual(retrieve(self.h, 'Python安卓软件', self.new), [])
+
+    def test_long_message_tail_and_cached_voice_are_recalled_together(self):
+        user = self.h.append(self.old, 'user', '（语音消息）')
+        with self.h.db:
+            self.h.db.execute('INSERT INTO audio_parses VALUES (?,?,?)', (user, '我的仪表是 UT139C', 'parser'))
+        self.h.append(self.old, 'assistant', '说明' * 2200 + 'UT139C 读数是 4.81 V')
+        self.assertFalse(retrieve(self.h, 'UT139', self.new, automatic=True))
+        found = retrieve(self.h, 'UT139C', self.new, automatic=True)
+        self.assertEqual(found[0]['message_id'], user)
+        for block in recall_variants(found, 2000, 'UT139C'):
+            self.assertIn('我的仪表', block)
+            self.assertIn('4.81 V', block)
+        self.assertTrue(recall_variants(found, 2000, 'UT139C'))
+
+    def test_continuation_finds_older_branch_evidence_not_recent_duplicates(self):
+        self.h.append(self.old, 'user', '调光模块 LMX320 实测稳定')
+        self.h.append(self.old, 'assistant', '已确认使用 D9')
+        start = self.h.append(self.old, 'user', '调光模块 LMX320 下一阶段怎么做？')
+        self.h.append(self.old, 'assistant', '开始采样')
+        self.h.append(self.old, 'user', '继续')
+        query = recall_query(self.h.path(self.old))
+        found = retrieve(self.h, query, self.old, before=start, automatic=True)
+        self.assertIn('D9', found[0]['text'])
+        self.assertNotIn('开始采样', str(found))
+
+    def test_temporary_chats_and_failed_turns_stay_out_of_recall(self):
+        temp = self.h.create(temporary=True)
+        self.assertEqual(retrieve(self.h, 'Python安卓软件', temp), [])
+        self.h.append(temp, 'user', '仅供测试 XQ739')
+        self.h.append(temp, 'assistant', '收到')
+        self.h.append(self.old, 'user', 'XQ739')
+        self.h.append(self.old, 'assistant', '不完整', state='failed')
+        self.assertFalse(retrieve(self.h, 'XQ739', self.new))
+
+    def test_bare_continue_in_new_chat_only_resumes_same_project(self):
+        self.assertFalse(retrieve(self.h, '继续', self.new, automatic=True))
+        same = self.h.create(project_id=self.h.project(self.old)['id'])
+        result = retrieve(self.h, '继续', same, automatic=True)
+        self.assertEqual([row['message_id'] for row in result], [self.user])
 
     def test_invalid_extraction_and_deleted_source(self):
         self.assertEqual(parse_candidates('not json'), [])

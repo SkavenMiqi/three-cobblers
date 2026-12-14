@@ -14,6 +14,8 @@ with tempfile.TemporaryDirectory() as folder:
     os.environ['TALKAPP_DATA_DIR'] = folder
     from main import register_font
     register_font()
+    from utils.skin import load_skin
+    load_skin()
     from talkapp.ui import ChatView
     from talkapp.legacy_widgets import Bubble
     from talkapp.markdown_view import MarkdownView
@@ -85,5 +87,15 @@ with tempfile.TemporaryDirectory() as folder:
             next(widget for widget in bubble.walk() if getattr(widget, 'text', None) == '图').dispatch('on_release')
             assert any(isinstance(widget, Image) for widget in bubble.walk())
         assert view.history.node(reply)['text'] == original
+        with view.history.db:
+            view.history.db.execute('UPDATE messages SET created=? WHERE id=?', ('2026-12-08 12:00:00', question))
+            view.history.db.execute('UPDATE messages SET created=? WHERE id=?', ('2026-12-08 12:02:00', reply))
+        with patch.object(view, 'android', True), patch.object(view, 'harness_reports',
+                return_value=[('completed', '电脑已完成', '2026-12-08 12:01:00')]):
+            view.render(page_start=120)
+            widgets = list(reversed(view.messages.children))
+            report = next(widget for widget in widgets if any(getattr(child, 'text', '') == '电脑已完成' for child in widget.children))
+            bubbles = [widget for widget in widgets if isinstance(widget, Bubble)]
+            assert widgets.index(bubbles[0]) < widgets.index(report) < widgets.index(bubbles[1])
         view.shutdown()
     print('mobile render checks passed')

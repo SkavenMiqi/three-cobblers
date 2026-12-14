@@ -85,22 +85,65 @@ def fetch_page(url):
     raise ValueError('网页重定向过多')
 
 
-def search_web(query, endpoint='', key=''):
+def search_commons_images(query):
+    with httpx.Client(timeout=15, follow_redirects=False) as client:
+        response = client.get('https://commons.wikimedia.org/w/api.php', headers={'User-Agent': 'TalkApp/1.0'},
+                              params={'action': 'query', 'generator': 'search', 'gsrnamespace': 6,
+                                      'gsrsearch': query, 'gsrlimit': 8, 'prop': 'imageinfo',
+                                      'iiprop': 'url|mime', 'format': 'json', 'formatversion': 2})
+        response.raise_for_status()
+        pages = response.json().get('query', {}).get('pages', [])
+    results = []
+    for page in sorted(pages, key=lambda item: item.get('index', 0)):
+        info = next(iter(page.get('imageinfo', [])), {})
+        url = info.get('descriptionurl', '')
+        if info.get('mime') not in ('image/jpeg', 'image/png', 'image/webp', 'image/gif') or not url.startswith(
+                'https://commons.wikimedia.org/wiki/File:'):
+            continue
+        results.append({'title': page.get('title', '').removeprefix('File:')[:160], 'url': url,
+                        'text': 'Wikimedia Commons 图片原页（含原图、作者和许可）。', 'kind': 'image_page'})
+        if len(results) == 3:
+            break
+    return results
+
+
+def search_web(query, endpoint='', key='', *, images=False):
     if not key:
         raise ValueError('联网搜索尚未配置Tavily密钥；直接粘贴网页链接可免搜索密钥阅读')
-    with httpx.Client(timeout=25) as client:
+    options = {'query': query[:1000], 'max_results': 4, 'search_depth': 'basic'}
+    if images:
+        options.update(include_images=True, include_image_descriptions=True)
+    with httpx.Client(timeout=20, follow_redirects=False) as client:
         response = client.post(endpoint or 'https://api.tavily.com/search',
             headers={'Authorization': 'Bearer ' + key},
-            json={'query': query[:1000], 'max_results': 4, 'search_depth': 'basic'})
+            json=options)
         response.raise_for_status()
-        return [{'title': row.get('title', ''), 'url': row['url'], 'text': row.get('content', '')[:3500]}
-                for row in response.json().get('results', []) if row.get('url', '').startswith(('https://', 'http://'))][:4]
+        payload = response.json()
 
+    def usable_url(url):
+        if not isinstance(url, str) or len(url) > 1600 or any(char.isspace() for char in url):
+            return False
+        try:
+            parsed = urlparse(url)
+            return parsed.scheme in ('https', 'http') and parsed.hostname and not (parsed.username or parsed.password)
+        except ValueError:
+            return False
 
-def needs_search(text, mode):
-    if mode == 'off':
-        return False
-    return mode == 'on' or any(word in text.lower() for word in ('搜索', '查一下', '联网', '最新', '新闻', '今天的', '股价', '天气', '实时', 'search'))
+    results = [{'title': str(row.get('title') or row['url'])[:160], 'url': row['url'],
+                'text': str(row.get('content') or '')[:850]}
+               for row in payload.get('results') or [] if isinstance(row, dict) and usable_url(row.get('url'))][:4]
+    if images:
+        pictures = []
+        for row in payload.get('images') or []:
+            url = row.get('url') if isinstance(row, dict) else row
+            if usable_url(url) and all(item['url'] != url for item in pictures):
+                caption = str(row.get('description') or '')[:180] if isinstance(row, dict) else ''
+                pictures.append({'title': caption or f'图片 {len(pictures) + 1}', 'url': url,
+                                 'text': '', 'kind': 'image'})
+            if len(pictures) == 3:
+                break
+        results = pictures + results[:3]
+    return results
 
 
 def select_passages(text, query, limit=5000):

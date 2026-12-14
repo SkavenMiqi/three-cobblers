@@ -30,13 +30,18 @@ with tempfile.TemporaryDirectory() as directory:
         def speak(text):
             calls[0] += 1
             Clock.schedule_once(lambda _: app.chat.speech_notice('朗读完成'), .1)
+            if calls[0] == 2:
+                Clock.schedule_once(check)
         app.chat.speaker.speak = speak
         app.chat.voice()
-        Clock.schedule_once(check, 2)
+        Clock.schedule_once(check, 10)
 
     def check(_):
         session = app.chat.voice_session
-        assert calls[0] >= 1
+        if calls[0] < 2:
+            print('Voice session stalled:', session.phase)
+            app.stop()
+            return
         session.dismiss()
         assert not session.active and session.token.is_set()
         completed[0] = True

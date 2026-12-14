@@ -2,10 +2,14 @@
 import subprocess
 import threading
 import time
+import hashlib
 from pathlib import Path
 from dataclasses import replace
 from kivy.clock import Clock
 from kivy.animation import Animation
+from kivy.metrics import dp
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.popup import Popup
 from kivy.utils import platform
 import re
 from . import theme
@@ -303,46 +307,136 @@ class HarnessMixin:
             return
         self.harness_connected = connected
         indicator = self.harness_indicator
-        Animation.cancel_all(indicator)
+        Animation.cancel_all(indicator, 'color')
         if not connected:
             color = theme.TEXT_MUTED if connected is None else theme.DANGER
             indicator.color = color
             self.show_status('找不到 Harness' if connected is None else 'Harness 连接失败', color)
             return
-        indicator.color = (.25, 1, .46, 1)
+        indicator.color = (.72, 1, .81, 1)
         self.show_status('连接成功', theme.LED_GREEN)
-        pulse = (Animation(color=(.09, .55, .24, 1), duration=.65)
-                 + Animation(color=(.25, 1, .46, 1), duration=.65))
-        pulse.repeat = True
-        pulse.start(indicator)
+        Animation(color=theme.LED_GREEN, duration=.48, t='out_quad').start(indicator)
 
     def observe_harness(self, harness, revision, rows, *, probe=False):
-        from . import harness_collaboration, harness_lan
+        from . import harness_collaboration, harness_events, harness_lan
         snapshot = (harness, rows)
         unchanged = self.harness_observe_ack == snapshot
         if self.harness_observe_pending or (unchanged and not probe):
             return
+        target_scope = harness[1]
+        try:
+            box_scope = self.harness_inbox_scope(harness) if target_scope else None
+        except (OSError, ValueError, KeyError):
+            self.set_harness_status(False)
+            return
+        after = harness_events.phone_inbox(self.history.db, scope=box_scope) if box_scope else 0
         self.harness_observe_pending = True
+        inbox_ready = self.harness_inbox_ready
 
         def sync():
             ok = False
+            messages = []
             try:
-                harness_lan.configure(harness[0])
-                ok = rows is None or unchanged or harness_collaboration.observe(*harness, revision, rows)
+                inbox = harness_lan.configure(harness[0], inbox=True)
+                ok = (rows is None or (unchanged and inbox_ready == inbox)
+                      or harness_collaboration.observe(*harness, revision, rows))
+                if ok and inbox and target_scope:
+                    messages = harness_lan.call(harness[0], 'inbox', scope=target_scope, after=after)
             except harness_lan.HostUnavailable:
                 ok = None
-            except ValueError:
-                pass  # Offline background sync never prevents a normal answer.
+            except (OSError, ValueError, KeyError):
+                ok = False  # Offline sync never prevents a normal answer.
 
             def done(_):
                 self.harness_observe_pending = False
                 if not self.closed:
                     self.set_harness_status(ok)
                     self.harness_observe_ack = snapshot if ok else None
+                    self.harness_inbox_ready = inbox if ok else False
+                    if messages:
+                        try:
+                            if box_scope != self.harness_inbox_scope(harness):
+                                return
+                            added = harness_events.receive(self.history.db, box_scope, messages)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            return
+                        target = self.harness_target(self.chat_id)
+                        if added and target and target[1] == target_scope:
+                            self.harness_reports_dirty = True
+                            if self.follow and not self.busy:
+                                self.render()
+                                self.bottom()
+                            elif not self.busy:
+                                self.notice('收到 Harness 工作回执')
 
             Clock.schedule_once(done)
 
         threading.Thread(target=sync, daemon=True).start()
+
+    @staticmethod
+    def harness_inbox_scope(target):
+        from .lan_pairing import _computer
+        root, scope = target
+        _, _, fingerprint, secret = _computer(root)
+        return hashlib.sha256(f'{fingerprint}:{secret}:{scope}'.encode()).hexdigest()
+
+    def open_harness_inbox(self):
+        from .harness_events import KINDS, phone_inbox
+        from .widgets import button, field
+        target = self.harness_target(self.chat_id)
+        if not target:
+            return self.notice('当前会话未连接 Harness 收件箱')
+        try:
+            scope = self.harness_inbox_scope(target)
+        except (OSError, ValueError, KeyError):
+            return self.notice('无法读取 Harness 配对信息')
+        body = BoxLayout(orientation='vertical', padding=dp(8), spacing=dp(6))
+        display = field('', readonly=True)
+        body.add_widget(display)
+        popup = Popup(title='Harness · 当前会话收件箱', content=body, size_hint=(.94, .84))
+
+        def refresh(*_):
+            if self.closed:
+                return False
+            phone_inbox(self.history.db, scope=scope)
+            rows = self.history.db.execute('''SELECT kind,text,created FROM harness_inbox
+                WHERE scope=? ORDER BY id DESC LIMIT 50''', (scope,))
+            display.text = '\n\n'.join(f'{KINDS[kind]} · {created} UTC\n{text}' for kind, text, created in rows) or '尚未收到电脑消息。'
+
+        body.add_widget(button('关闭', popup.dismiss, size_hint_y=None, height=dp(44)))
+        refresh()
+        event = Clock.schedule_interval(refresh, 2)
+        popup.bind(on_dismiss=lambda *_: event.cancel())
+        popup.open()
+
+    def harness_reports(self, limit=3):
+        from .harness_events import recent
+        target = self.harness_target(self.chat_id)
+        if not target:
+            return []
+        try:
+            scope = self.harness_inbox_scope(target)
+        except (OSError, ValueError, KeyError):
+            return []
+        return recent(self.history.db, scope, limit)
+
+    def add_harness_report(self, kind, text, created):
+        from .harness_events import KINDS
+        from .legacy_widgets import surface
+        from .widgets import message
+        from .time_display import timestamp
+        card = BoxLayout(orientation='vertical', padding=[dp(12), dp(6)], size_hint_y=None,
+                         size_hint_x=.88, pos_hint={'center_x': .5})
+        card.bind(minimum_height=card.setter('height'))
+        from utils import fx
+        surface(card, theme.PANEL)
+        fx.surface(card, 'glass', theme.VFD_CYAN, cut=5)
+        heading = message(f'Harness · {KINDS[kind]} · {timestamp(created)}')
+        heading.color = theme.VFD_CYAN
+        heading.font_size = dp(11)
+        card.add_widget(heading)
+        card.add_widget(message(text))
+        self.messages.add_widget(card)
 
     def sync_current_harness(self, *_):
         if self.closed or self.harness_observe_pending:

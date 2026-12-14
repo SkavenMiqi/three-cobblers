@@ -1,14 +1,152 @@
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from talkapp import harness_lan, lan_pairing, harness_collaboration
+from talkapp import harness_lan, lan_pairing, harness_collaboration, harness_events
 from talkapp.pairing_qr import validate_invitation
 
 
 class HarnessLanTests(unittest.TestCase):
+    def test_newer_phone_bundle_downloads_once_and_never_runs(self):
+        import base64, hashlib
+        from talkapp.harness_setup import VERSION
+        address = lan_pairing.local_address()
+        if not address:
+            self.skipTest('No private IPv4 interface')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phone = root / 'phone'
+            phone.mkdir()
+            host = harness_lan.HarnessHost(root, address, root, port=0, request=lambda *_: {})
+            try:
+                harness_lan.pair(phone, host.invitation())
+                version = VERSION + 1
+                def offer():
+                    return harness_lan.call(phone, 'configure', manifest=harness_lan.MANIFEST, bundle_version=version)
+                self.assertEqual(offer()['download_version'], version)
+                data = b'PK\x03\x04' + bytes(60000)
+                payload = dict(version=version, data=base64.b64encode(data).decode())
+                with self.assertRaises(ValueError):
+                    harness_lan.call(phone, 'bundle_update', **payload, sha256='0' * 64)
+                self.assertTrue(harness_lan.call(phone, 'bundle_update', **payload, sha256=hashlib.sha256(data).hexdigest()))
+                self.assertEqual(offer()['available_version'], version)
+                self.assertEqual((root / f'talkapp-harness-v{version}.zip').read_bytes(), data)
+            finally:
+                host.close()
+                host.worker.join(4)
+
+    def test_phone_commands_separate_questions_from_actions(self):
+        for text in ('让电脑端跑一下测试', '请让电脑端的 Harness 帮忙编译，不要上传', '交给电脑：检查这个问题'):
+            self.assertEqual(harness_collaboration.command(text), harness_collaboration.NAME)
+        for text in ('电脑任务进度', '查一下电脑端任务结果', 'Harness 做完了吗？'):
+            self.assertEqual(harness_collaboration.command(text), harness_collaboration.STATUS_NAME)
+        for text in ('不要让电脑端运行', '让电脑端干活是什么意思？', '比如“让电脑端写代码”', '让电脑端运行可以吗', '继续'):
+            self.assertIsNone(harness_collaboration.command(text))
+
+    def test_delegation_does_not_report_previous_result_while_queued(self):
+        address = lan_pairing.local_address()
+        if not address:
+            self.skipTest('No private IPv4 interface')
+        sent, accepted = [], []
+        def request(method, path, body=None):
+            if path == '/api/session/ses_test':
+                return {'id': 'ses_test', 'location': {'directory': str(root)}, 'model': {'id': 'astra'}}
+            if path.endswith('/inbox'):
+                return [{'id': 'msg_' + 'a' * 32}]
+            if path.endswith('/prompt'):
+                self.assertEqual(path, '/api/session/ses_test/prompt')
+                self.assertEqual(body['delivery'], 'queue')
+                sent.append(body['text'])
+                return {'id': body['id']}
+            if '/message?' in path:
+                key = 'new' if ready[0] else 'old'
+                return [{'type': 'assistant', 'content': [{'type': 'text', 'text': 'desktop only'}]},
+                        {'type': 'user', 'id': 'desktop'}, {'type': 'idle', 'outcome': 'succeeded'},
+                        {'type': 'assistant', 'model': {'id': 'sol'}, 'content': [{'type': 'text', 'text': key + ' result'}]},
+                        {'type': 'user', 'id': 'msg_' + 'a' * 32 if ready[0] else key}]
+            if path.endswith('/permission'):
+                return []
+            return {'outcome': 'succeeded'}
+        ready = [False]
+        from threading import Event
+        cancel = Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phone = root / 'phone'
+            phone.mkdir()
+            host = harness_lan.HarnessHost(root, address, root, port=0, request=request)
+            try:
+                target = (phone, 'b' * 32)
+                harness_lan.pair(phone, host.invitation())
+                self.assertIn('接管手机委派', harness_collaboration.check(*target)['answer'])
+                harness_lan.bind_session(root, root, 'ses_test', request)
+                with patch.object(cancel, 'wait', return_value=True):
+                    result = harness_collaboration.delegate(*target, {'task': '编译，不上传'}, cancel,
+                        observed=(1, [['user', '项目背景']]), request_id='a' * 32, accepted=accepted.append)
+                self.assertTrue(accepted)
+                self.assertIn('已提交', result['status'])
+                self.assertNotIn('old result', str(harness_collaboration.check(*target)))
+                self.assertIn('不提交新任务', harness_collaboration.delegate(*target, {'task': '重复'}, cancel)['status'])
+                ready[0] = True
+                result = harness_collaboration.check(*target)
+                self.assertEqual(result['status'], '已完成')
+                self.assertIn('new result', result['answer'])
+                self.assertIn('实际回复模型：sol', result['answer'])
+                self.assertNotIn('desktop only', result['answer'])
+                self.assertEqual(len(sent), 1)
+                self.assertIn('编译，不上传', sent[0])
+                self.assertIn('项目背景', sent[0])
+            finally:
+                host.close()
+                host.worker.join(4)
+
+    def test_reverse_delivery_survives_restart_and_replay_without_model_calls(self):
+        address = lan_pairing.local_address()
+        if not address:
+            self.skipTest('No private IPv4 interface')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phone = root / 'phone'
+            phone.mkdir()
+            a, b = 'a' * 32, 'b' * 32
+            host = harness_lan.HarnessHost(root, address, root, port=0, request=lambda *_: {})
+            port = host.port
+            try:
+                harness_lan.pair(phone, host.invitation())
+                self.assertTrue(harness_lan.configure(phone, inbox=True))
+                self.assertTrue(harness_collaboration.observe(phone, a, 1, [['user', 'debug']]))
+                with self.assertRaises(ValueError):
+                    harness_events.enqueue(root, root, b, 'debug', 'wrong scope')
+                mid = harness_events.enqueue(root, root, a, 'completed', '作业完成了')
+            finally:
+                host.close()
+                host.worker.join(4)
+
+            def unexpected_request(*_):
+                self.fail('Delivery called OpenCode')
+
+            host = harness_lan.HarnessHost(root, address, root, port=port, request=unexpected_request)
+            try:
+                self.assertEqual(harness_lan.call(phone, 'inbox', scope=b, after=0), [])
+                batch = harness_lan.call(phone, 'inbox', scope=a, after=0)
+                self.assertEqual([event['id'] for event in batch], [mid])
+                self.assertEqual(harness_lan.call(phone, 'inbox', scope=a, after=0), batch)
+                db = sqlite3.connect(':memory:')
+                try:
+                    self.assertEqual(len(harness_events.receive(db, a, batch)), 1)
+                    self.assertEqual(harness_events.receive(db, a, batch), [])
+                    after = harness_events.phone_inbox(db, scope=a)
+                finally:
+                    db.close()
+                self.assertEqual(harness_lan.call(phone, 'inbox', scope=a, after=after), [])
+                self.assertEqual(harness_lan.call(phone, 'inbox', scope=a, after=0), [])
+            finally:
+                host.close()
+                host.worker.join(4)
+
     def test_snapshot_keeps_error_without_reply_and_prioritizes_it_over_long_text(self):
         error = '等待模型接口响应超时，请稍后重试'
         failed = {'role': 'assistant', 'state': 'failed', 'text': '', 'error': error,

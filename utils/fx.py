@@ -76,7 +76,7 @@ def gradient_texture(color_top, color_bottom, height=64):
 
 # ---- Brushed metal texture ----
 
-def brushed_metal_texture(size=128, alpha=0.08):
+def brushed_metal_texture(size=128, alpha=0.037):
     """Horizontal-brushed metal noise: per-row random streaks, low alpha white over panel.
     
     Returns size×size tileable texture with horizontal grain.
@@ -199,7 +199,7 @@ def vignette_texture(size=128):
             dist = math.sqrt(dx * dx + dy * dy)
             t = dist / max_dist
             # Smoothstep falloff.
-            alpha = t * t * (3 - 2 * t) * 0.55
+            alpha = t * t * (3 - 2 * t) * 0.38
             pixels.extend(_rgba_to_bytes(0, 0, 0, alpha))
     
     return _make_texture(key, size, size, pixels, wrap='clamp_to_edge', mag='linear')
@@ -239,47 +239,25 @@ def key_texture(color, pressed=False, disabled=False, border=2, size=16):
         b = b * 0.3 + gray * 0.7
         luma = gray
     
-    # Gradient: lighten top, darken bottom (or reverse if pressed).
-    if luma < 0.4:
-        top_lift = 0.18 if not pressed else -0.08
-        bot_drop = -0.08 if not pressed else 0.10
-    else:
-        top_lift = 0.10 if not pressed else -0.12
-        bot_drop = -0.12 if not pressed else 0.08
-    
-    r_top = max(0, min(1, r + top_lift))
-    g_top = max(0, min(1, g + top_lift))
-    b_top = max(0, min(1, b + top_lift))
-    r_bot = max(0, min(1, r + bot_drop))
-    g_bot = max(0, min(1, g + bot_drop))
-    b_bot = max(0, min(1, b + bot_drop))
-    
+    # Satin face, a narrow polished lip and a dark contact edge. Bake the
+    # highlights into the face so the result doesn't depend on the backdrop.
+    light = luma > .4
     pixels = []
     for row in range(size):
+        t = row / (size - 1)
+        lift = (.03 - .075 * t) if pressed else (.075 * t - .018 + .02 * t**5)
+        if light:
+            lift = lift * 1.55 - .04
         for col in range(size):
-            # Bevel edges.
-            if row >= size - border:
-                # Top edge: highlight unless pressed.
-                if not pressed:
-                    pixels.extend(_rgba_to_bytes(1, 1, 1, 0.28 * a))
-                else:
-                    pixels.extend(_rgba_to_bytes(0, 0, 0, 0.35 * a))
-            elif row < border:
-                # Bottom edge: shadow unless pressed.
-                if not pressed:
-                    pixels.extend(_rgba_to_bytes(0, 0, 0, 0.35 * a))
-                else:
-                    pixels.extend(_rgba_to_bytes(1, 1, 1, 0.18 * a))
-            elif col < border or col >= size - border:
-                # Left/right edge: neutral.
-                pixels.extend(_rgba_to_bytes(r, g, b, a))
-            else:
-                # Interior gradient.
-                t = (row - border) / max(1, size - 2 * border - 1)
-                rr = r_bot + t * (r_top - r_bot)
-                gg = g_bot + t * (g_top - g_bot)
-                bb = b_bot + t * (b_top - b_bot)
-                pixels.extend(_rgba_to_bytes(rr, gg, bb, a))
+            side = min(col, size - 1 - col)
+            edge = .045 if side == 0 else 0
+            if row == size - 1:
+                edge = -.06 if pressed else .135
+            elif row == 0:
+                edge = .055 if pressed else -.08
+            alpha = a if side + min(row, size - 1 - row) >= border else 0
+            rgb = [max(0, min(1, c + lift + edge)) for c in (r, g, b)]
+            pixels.extend(_rgba_to_bytes(*rgb, alpha))
     
     tex = _make_texture(('key', key), size, size, pixels, wrap='clamp_to_edge', mag='linear')
     _KEY_TEX_CACHE[key] = tex
@@ -329,7 +307,7 @@ def chamfered_rect_points(x, y, w, h, cut_tr=0, cut_bl=0):
     return points
 
 
-def chamfered_mesh(x, y, w, h, cut_tr=0, cut_bl=0, texture=None):
+def chamfered_mesh(x, y, w, h, cut_tr=0, cut_bl=0, texture=None, repeat=(1, 1)):
     """Build triangle-fan Mesh for chamfered rectangle with optional gradient texture.
     
     Returns Mesh instruction. If texture provided, maps v coords from bottom (0) to top (1).
@@ -343,11 +321,11 @@ def chamfered_mesh(x, y, w, h, cut_tr=0, cut_bl=0, texture=None):
     indices = []
     
     # Center vertex: u=0.5, v=0.5.
-    vertices.extend([cx, cy, 0.5, 0.5])
+    vertices.extend([cx, cy, repeat[0] / 2, repeat[1] / 2])
     for i, (px, py) in enumerate(pts):
         u = (px - x) / max(1, w)
         v = (py - y) / max(1, h)
-        vertices.extend([px, py, u, v])
+        vertices.extend([px, py, u * repeat[0], v * repeat[1]])
         # Triangle: center, current, next.
         indices.extend([0, i + 1, (i + 1) % n + 1])
     
@@ -444,7 +422,7 @@ class Plate:
         g = self.group
         
         # 1. Soft drop shadow (offset down slightly).
-        shadow_offset = dp(3)
+        shadow_offset = dp(2)
         g.add(Color(*theme.SHADOW))
         g.add(chamfered_mesh(x, y - shadow_offset, w, h, cut_tr, cut_bl))
         
@@ -458,9 +436,9 @@ class Plate:
         
         # 3. Brushed metal overlay (tiled, low alpha).
         metal_tex = brushed_metal_texture()
-        metal_size = 128  # Texture size.
         g.add(Color(1, 1, 1, 1))
-        g.add(chamfered_mesh(x, y, w, h, cut_tr, cut_bl, texture=metal_tex))
+        g.add(chamfered_mesh(x, y, w, h, cut_tr, cut_bl, texture=metal_tex,
+                             repeat=(w / dp(196), h / dp(96))))
 
         if not self.border:
             return
@@ -469,47 +447,36 @@ class Plate:
         g.add(Color(*theme.PLATE_EDGE))
         edge_points = [coord for pt in pts for coord in pt]
         edge_points.extend(pts[0])  # Close loop.
-        g.add(Line(points=edge_points, width=dp(1.2), cap='none', joint='miter'))
+        g.add(Line(points=edge_points, width=dp(.55), cap='none', joint='miter'))
         
         # 5. Inner bevel: top-left highlight, bottom-right shadow.
-        inset = dp(1.5)
-        inner_pts = chamfered_rect_points(x + inset, y + inset, w - 2 * inset, h - 2 * inset, 
-                                          max(0, cut_tr - inset), max(0, cut_bl - inset))
-        # Top + left edges: highlight.
-        if len(inner_pts) >= 3:
-            highlight_pts = [coord for pt in inner_pts[:3] for coord in pt]
-            g.add(Color(*theme.BEVEL_LIGHT))
-            g.add(Line(points=highlight_pts, width=dp(1.0), cap='none'))
-        
-        # Bottom + right edges: shadow.
-        if len(inner_pts) >= 5:
-            shadow_pts = [coord for pt in inner_pts[2:] for coord in pt]
-            g.add(Color(*theme.BEVEL_DARK))
-            g.add(Line(points=shadow_pts, width=dp(1.0), cap='none'))
+        lip = min(dp(1), h / 2)
+        g.add(Color(*theme.BEVEL_LIGHT))
+        g.add(Rectangle(pos=(x, y + h - lip), size=(w - cut_tr, lip)))
+        g.add(Color(*theme.BEVEL_DARK))
+        g.add(Rectangle(pos=(x + cut_bl, y), size=(w - cut_bl, lip)))
 
         # Short calibrated channel marker, rather than a full neon outline.
-        g.add(Color(*self.accent[:3], 0.8))
-        g.add(Line(points=(x + dp(12), y + h - dp(1),
-                           x + min(w * 0.24, dp(48)), y + h - dp(1)), width=dp(1)))
+        g.add(Color(*self.accent[:3], .85))
+        g.add(Rectangle(pos=(x + min(w * .08, dp(12)), y + h - lip),
+                        size=(min(w * .18, dp(36)), lip)))
     
     def _draw_glass(self, x, y, w, h, cut_tr, cut_bl, pts):
         """Recessed smoked glass: dark edges (inset look), glass gradient, scanlines."""
         g = self.group
         
         # 1. Recessed rim: dark top-left, lighter bottom-right (inverse bevel).
-        inset = dp(2)
+        inset = min(dp(1), w / 3, h / 3)
         inner_pts = chamfered_rect_points(x + inset, y + inset, w - 2 * inset, h - 2 * inset,
                                           max(0, cut_tr - inset), max(0, cut_bl - inset))
         # Outer edge: dark.
         g.add(Color(*theme.BEVEL_DARK))
         outer_edge = [coord for pt in pts for coord in pt]
         outer_edge.extend(pts[0])
-        g.add(Line(points=outer_edge, width=dp(1.5), cap='none', joint='miter'))
+        g.add(Line(points=outer_edge, width=dp(.55), cap='none', joint='miter'))
         
         # 2. Inner glass face: gradient with accent tint at top.
-        glass_top = (theme.GLASS_TOP[0] + self.accent[0] * 0.08,
-                     theme.GLASS_TOP[1] + self.accent[1] * 0.08,
-                     theme.GLASS_TOP[2] + self.accent[2] * 0.08, 1)
+        glass_top = tuple(theme.GLASS_TOP[i] + self.accent[i] * .08 for i in range(3)) + (1,)
         grad_tex = gradient_texture(glass_top, theme.GLASS_BOTTOM, height=32)
         g.add(Color(1, 1, 1, 1))
         if len(inner_pts) > 2:
@@ -520,19 +487,16 @@ class Plate:
         scan_tex = scanlines_texture()
         g.add(Color(1, 1, 1, 1))
         # Tile scanlines: repeat texture coordinates.
-        tile_h = int(dp(4))
-        repeats = max(1, int(h / tile_h))
-        scan_rect = Rectangle(pos=(x + inset, y + inset), size=(w - 2 * inset, h - 2 * inset),
-                              texture=scan_tex)
-        scan_rect.tex_coords = (0, 0, 1, 0, 1, repeats, 0, repeats)
-        g.add(scan_rect)
+        g.add(chamfered_mesh(x + inset, y + inset, w - 2 * inset, h - 2 * inset,
+                             max(0, cut_tr - inset), max(0, cut_bl - inset),
+                             texture=scan_tex, repeat=(1, h / dp(4))))
         
         # 4. Inner edge: subtle highlight.
         g.add(Color(*theme.GLASS_HIGHLIGHT))
         if len(inner_pts) > 0:
             inner_edge = [coord for pt in inner_pts for coord in pt]
             inner_edge.extend(inner_pts[0])
-            g.add(Line(points=inner_edge, width=dp(0.8), cap='none', joint='miter'))
+            g.add(Line(points=inner_edge, width=dp(.55), cap='none', joint='miter'))
 
 
 # ---- Chassis background helper ----
@@ -581,8 +545,8 @@ class Chassis:
 
         grid_tex = dot_grid_texture(spacing=32)
         grid_size = int(dp(32))
-        repeat_x = max(1, int(w / grid_size) + 1)
-        repeat_y = max(1, int(h / grid_size) + 1)
+        repeat_x = w / grid_size
+        repeat_y = h / grid_size
         g.add(Color(1, 1, 1, 1))
         grid_rect = Rectangle(pos=(x, y), size=(w, h), texture=grid_tex)
         grid_rect.tex_coords = (0, 0, repeat_x, 0, repeat_x, repeat_y, 0, repeat_y)
@@ -662,3 +626,21 @@ def chassis(widget):
     widget.bind(pos=sync, size=sync)
     sync()
     return drawing
+
+
+def reveal(widget, dx=0, dy=0):
+    """Short entrance for newly added content, not for recycled history rows."""
+    if not state.enhanced:
+        return
+    from kivy.animation import Animation
+    offset = Translate(dp(dx), dp(dy))
+    widget.canvas.before.insert(0, PushMatrix())
+    widget.canvas.before.insert(1, offset)
+    widget.canvas.after.add(PopMatrix())
+    widget.opacity = .3
+    motion = Animation(opacity=1, duration=.19, t='out_cubic')
+    def move(_, target, progress):
+        remaining = (1 - progress) ** 3
+        offset.x, offset.y = dp(dx) * remaining, dp(dy) * remaining
+    motion.bind(on_progress=move)
+    motion.start(widget)

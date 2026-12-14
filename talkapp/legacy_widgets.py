@@ -43,17 +43,21 @@ class Bubble(BoxLayout):
         super().__init__(orientation="vertical", size_hint_y=None,
                          padding=[dp(12), dp(8)], spacing=dp(2), **kwargs)
         self.bind(minimum_height=self.setter("height"))
-        surface(self, bg)
+        with self.canvas.before:
+            self.base_color = Color(*bg)
+            base = Rectangle()
         fx.surface(self, 'glass', theme.VFD_BLUE if kind == 'user' else theme.VFD_CYAN, cut=8)
         with self.canvas.before:
-            Color(*(theme.VFD_BLUE if kind == "user" else theme.BORDER_DIM))
+            Color(*(theme.VFD_BLUE if kind == 'user' else theme.BORDER_DIM))
             edge = Rectangle(pos=self.pos, size=(dp(2), self.height))
 
         def place_edge(*_):
             # User signal enters from the right, AI data from the left.
-            edge.pos = (self.right - dp(2), self.y) if kind == 'user' else self.pos
-            edge.size = (dp(2), self.height)
+            base.pos, base.size = self.pos, self.size
+            edge.pos = (self.x + self.width - dp(2) if kind == 'user' else self.x, self.y + self.height - dp(27))
+            edge.size = (dp(2), dp(14))
         self.bind(pos=place_edge, size=place_edge)
+        place_edge()
         self.wide = False
         self._host = None
         if kind == 'user':
@@ -68,10 +72,11 @@ class Bubble(BoxLayout):
         self.source_label = source
         self.content = DisplayTextInput(text=text, font_size=dp(15) * appearance.font_scale, foreground_color=fg,
                                  background_normal="", background_active="", background_color=(0, 0, 0, 0),
-                                 cursor_color=(0, 0, 0, 0), padding=[dp(2), dp(2)], size_hint_y=None)
+                                 cursor_color=(0, 0, 0, 0), padding=[dp(2), dp(2)], size_hint_y=None,
+                                 line_spacing=dp(4) * appearance.font_scale)
         def resize(*_):
             Clock.schedule_once(lambda _: setattr(self.content, "height", max(dp(28),
-                len(self.content._lines) * self.content.line_height + dp(6))))
+                self.content.minimum_height + dp(2))))
         self.content.bind(width=resize, text=resize)
         self.add_widget(self.content)
         # Kivy weakly binds instance methods. A closure here retained every

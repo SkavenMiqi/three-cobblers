@@ -10,13 +10,12 @@ from kivy.clock import Clock
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
-from kivy.uix.button import Button
 from kivy.uix.modalview import ModalView
-from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 
 from .speech import SpeechConfig
 from .storage import data_dir
+from .widgets import button, field
 
 
 def record_until_silence(cancel, finish=None, progress=None, device=None):
@@ -121,17 +120,22 @@ class VoiceSession(ModalView):
         self.last_heard = ''
         self.recorder_done = threading.Event()
         self.recorder_done.set()
-        from .legacy_widgets import surface
+        from utils import fx
         from . import theme
-        body = BoxLayout(orientation='vertical', padding=dp(24), spacing=dp(16))
-        surface(body, theme.CHASSIS)
+        body = BoxLayout(orientation='vertical', padding=dp(16), spacing=dp(8))
+        fx.chassis(body)
         body.add_widget(Label(text='VOICE / 语音对话', color=theme.VFD_CYAN, font_size=dp(20)))
-        self.status = Label(text='正在准备麦克风…', font_size=dp(24))
+        self.status = Label(text='正在准备麦克风…', font_size=dp(22), color=theme.TEXT_PRIMARY, halign='center')
+        self.status.bind(size=self.status.setter('text_size'))
         body.add_widget(self.status)
         self.meter = Label(text='音量 ░░░░░░░░░░  ·  0.0 秒', size_hint_y=None, height=dp(30), font_size=dp(13))
+        self.meter.color = theme.VFD_CYAN
+        fx.surface(self.meter, 'glass', theme.VFD_CYAN, cut=5)
         body.add_widget(self.meter)
-        self.device_button = Button(text='麦克风：系统默认（点击切换）', size_hint_y=None, height=dp(40), font_size=dp(12))
-        self.device_button.bind(on_release=lambda *_: self.choose_microphone())
+        self.device_button = button('麦克风：系统默认（点击切换）', self.choose_microphone,
+                                    size_hint_y=None, height=dp(44), shorten=True, shorten_from='right')
+        self.device_button.font_size = dp(12)
+        self.device_button.bind(size=self.device_button.setter('text_size'))
         body.add_widget(self.device_button)
         self.transcript = Label(text='', size_hint_y=None, height=dp(64), font_size=dp(13), halign='left')
         self.transcript.bind(size=lambda w, s: setattr(w, 'text_size', s))
@@ -139,14 +143,11 @@ class VoiceSession(ModalView):
         self.caption = Label(text='说完稍停，我会自动接话', font_size=dp(14), halign='center')
         self.caption.bind(size=lambda w, s: setattr(w, 'text_size', (s[0], s[1])))
         body.add_widget(self.caption)
-        self.finish_button = Button(text='说完了 · 停止听并识别', size_hint_y=None, height=dp(48))
-        self.finish_button.bind(on_release=lambda *_: self.force_finish())
+        self.finish_button = button('说完了 · 停止听并识别', self.force_finish, tone='primary', size_hint_y=None, height=dp(48))
         body.add_widget(self.finish_button)
-        self.retry = Button(text='打断 / 重新听', size_hint_y=None, height=dp(48))
-        self.retry.bind(on_release=lambda *_: self.interrupt())
+        self.retry = button('打断 / 重新听', self.interrupt, size_hint_y=None, height=dp(48))
         body.add_widget(self.retry)
-        exit_button = Button(text='结束对话', size_hint_y=None, height=dp(48))
-        exit_button.bind(on_release=lambda *_: self.dismiss())
+        exit_button = button('结束对话', self.dismiss, tone='ghost', size_hint_y=None, height=dp(48))
         body.add_widget(exit_button)
         self.add_widget(body)
         self.bind(on_dismiss=lambda *_: self.close())
@@ -182,18 +183,17 @@ class VoiceSession(ModalView):
         for index, device in enumerate(sd.query_devices()):
             if device['max_input_channels'] < 1:
                 continue
-            control = Button(text=device['name'], size_hint_y=None, height=dp(44), font_size=dp(12))
-            def select(_, value=index, name=device['name']):
+            def select(value=index, name=device['name']):
                 self.input_device = value
                 self.device_button.text = '麦克风：' + name
                 popup.dismiss()
                 self.interrupt()
-            control.bind(on_release=select)
+            control = button(device['name'], select, size_hint_y=None, height=dp(44), shorten=True)
+            control.bind(size=control.setter('text_size'))
             items.add_widget(control)
         scroll.add_widget(items)
         body.add_widget(scroll)
-        close = Button(text='取消', size_hint_y=None, height=dp(40))
-        close.bind(on_release=lambda *_: popup.dismiss())
+        close = button('取消', popup.dismiss, tone='ghost', size_hint_y=None, height=dp(44))
         body.add_widget(close)
         popup.open()
 
@@ -266,8 +266,13 @@ class VoiceSession(ModalView):
         self.status.text = '思考中…'
         self.phase = 'thinking'
         self.chat.input.text = text
+        self.reply_id = getattr(self.chat, 'reply_id', None)
         self.chat.send()
-        self.reply_id = self.chat.reply_id
+        if self.chat.lan_routing:
+            self.phase = 'routing'
+            self.status.text = '正在判断请求类型…'
+            return
+        self.reply_id = getattr(self.chat, 'reply_id', None)
         if not self.chat.busy:
             self.fail('聊天未发送，请先配置可用的模型')
 
@@ -283,6 +288,15 @@ class VoiceSession(ModalView):
             self.status.text = '检测到声音 · 正在录音' if detected else '等待声音…'
             if seconds > 3 and level < 30:
                 self.caption.text = '当前声音很小或无输入，请确认上方选择的是实际麦克风'
+        if self.phase == 'routing' and not self.chat.lan_routing:
+            if getattr(self.chat, 'reply_id', None) == self.reply_id:
+                self.phase = 'waiting'
+                self.status.text = '请查看聊天窗口'
+                self.caption.text = '这次请求没有生成可朗读的回答，点「重新听」继续。'
+                return
+            self.reply_id = self.chat.reply_id
+            self.phase = 'thinking'
+            self.status.text = '思考中…'
         if self.phase == 'thinking' and not self.chat.busy:
             node = self.chat.history.node(self.reply_id)
             if not node or node['state'] != 'complete':
@@ -320,7 +334,8 @@ class VoiceSession(ModalView):
         self.caption.text = text
         # One inline setup instead of nested settings menus.
         if not hasattr(self, 'address'):
-            self.address = TextInput(text=self.endpoint(), multiline=False, size_hint_y=None, height=dp(44), font_size=dp(12))
+            self.address = field(self.endpoint(), multiline=False, size_hint_y=None, height=dp(44))
+            self.address.font_size = dp(12)
             self.children[0].add_widget(self.address, index=2)
 
     def interrupt(self):

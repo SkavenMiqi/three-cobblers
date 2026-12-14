@@ -12,11 +12,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 allow_summary = threading.Event()
 summary_started = threading.Event()
+go_sessions = []
 
 
 def fake_reply(config, rows, on_delta, cancel, **kwargs):
     from talkapp import diagram
     from talkapp.photo_annotations import MARKER
+    messages = kwargs.get('api_messages') or []
+    if messages and rows[-1][1] in ('ZX731 之前怎么定的？', 'ZX731 关掉记忆再问'):
+        context = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+        enabled = '关掉' not in rows[-1][1]
+        assert ('校准值 4.812' in context) == enabled
+        assert ('喜欢用表格作答' in context) == enabled
+        assert ('search_history' in {t['function']['name'] for t in kwargs['tools']}) == enabled
+        return '背景验证通过'
+    if rows and rows[-1][1] == '再搜一次，这次配套了工具' and messages:
+        if '应用实际取得的联网资料' not in messages[0]['content']:
+            on_delta('这次没有联网工具。')
+            return '这次没有联网工具。'
+        assert '搜索摘要' in messages[0]['content']
+        return '根据搜索结果找到 74HC164 的资料。'
+    if rows and rows[-1][1] == 'TI 是怎么描述 74HC164 的？' and messages:
+        results = [json.loads(item['content']) for item in messages if item['role'] == 'tool']
+        if len(results) < 2:
+            name, args = ('read_public_web_page', {'url': results[0]['results'][0]['url']}) if results else (
+                'search_public_web', {'query': '74HC164 datasheet'})
+            assert name in {tool['function']['name'] for tool in kwargs['tools']}
+            kwargs['on_tools']([{'id': f'web-{len(results)}', 'type': 'function',
+                                 'function': {'name': name, 'arguments': json.dumps(args)}}])
+            return ''
+        assert results[1]['text'] == '移位寄存器正文'
+        return '根据读到的网页，74HC164 是移位寄存器。'
+    if rows and rows[-1][1].startswith('Go 连接测试') and messages and not any(
+            message['role'] == 'tool' for message in messages):
+        session_id = kwargs.get('session_id')
+        assert session_id and session_id.startswith('ses_')
+        go_sessions.append(session_id)
+        raise ValueError('API 403：模拟服务商拒绝')
     if kwargs.get('task') == 'engineering_route':
         return 'CHAT'
     if kwargs.get('prompt', '').startswith('从用户原话提取可跨会话'):
@@ -37,7 +69,7 @@ def fake_reply(config, rows, on_delta, cancel, **kwargs):
             return ''
         assert results[-1]['saved']
         return '已勾选编译程序，烧录仍未完成。'
-    if kwargs.get('tools') and rows and '你好，测试基础聊天' in rows[-1][1]:
+    if kwargs.get('tools') and rows and '你好，测试基础聊天并添加步骤' in rows[-1][1]:
         messages = kwargs.get('api_messages') or []
         assert '当前对话的输出模式：精简' in messages[0]['content']
         if not any(item['role'] == 'tool' for item in messages):
@@ -162,7 +194,7 @@ with tempfile.TemporaryDirectory() as folder:
                 view.set_image(image_data(image_path))
                 view.set_image(image_data(image_path))
                 view.pending_files = [{'name': 'demo.txt', 'content': '文件的测试内容：Python学习计划。'}]
-                view.input.text = '你好，测试基础聊天'
+                view.input.text = '你好，测试基础聊天并添加步骤'
                 view.send()
             elif stage[0] == 1:
                 path = view.history.path(view.chat_id)
@@ -314,9 +346,93 @@ with tempfile.TemporaryDirectory() as folder:
                 assert [step['done'] for step in view.history.steps(view.chat_id)] == [1, 0]
                 assert view.progress_button.text.startswith('进度 1/2')
                 assert view.history.progress_notes(view.chat_id, '编译')[0]['text'] == 'IDE 编译通过，尚未烧录。'
+                view.config.api_base_url = 'https://opencode.ai/zen/go'
+                view.config.model = 'deepseek-v4.1-flash'
+                view.input.text = 'Go 连接测试 1'
+                view.send()
+            elif stage[0] == 9:
+                reply = view.history.path(view.chat_id)[-1]
+                assert reply['state'] == 'failed' and '模拟服务商拒绝' in reply['error']
+                view.regenerate(reply)
+            elif stage[0] == 10:
+                reply = view.history.path(view.chat_id)[-1]
+                assert reply['state'] == 'failed' and '模拟服务商拒绝' in reply['error']
+                assert len(go_sessions) == 2 and go_sessions[0] == go_sessions[1], go_sessions
+                from dataclasses import asdict, replace
+                from kivy.uix.popup import Popup
+                from talkapp.collaboration import CollaborationConfig, identity
+                spare = replace(view.config, model='spare-model')
+                spare.save()
+                view.config.save()
+                key = identity(asdict(spare))
+                CollaborationConfig(enabled=True, members=[key], audio_parser=key).save()
+                view.switch_model()
+                models = next(w for w in Window.children if isinstance(w, Popup) and w.title == '切换模型')
+                next(w for w in models.walk() if getattr(w, 'text', '') == '管理').dispatch('on_release')
+                assert next(w for w in models.walk() if getattr(w, 'text', '') == '使用中').disabled
+                next(w for w in models.walk() if getattr(w, 'text', '') == '删除').dispatch('on_release')
+                confirm = next(w for w in Window.children if isinstance(w, Popup) and w.title == '删除已保存模型？')
+                next(w for w in confirm.walk() if getattr(w, 'text', '') == '确认删除').dispatch('on_release')
+                assert all(profile['model'] != spare.model for profile in Config.profiles())
+                assert Config.load().model == view.config.model
+                roles = CollaborationConfig.load()
+                assert not roles.enabled and key not in roles.members and not roles.audio_parser
+                assert view.history.path(view.chat_id)[-1]['id'] == reply['id']
+                for widget in list(Window.children):
+                    if isinstance(widget, Popup):
+                        widget.dismiss(animation=False)
+                view.new_chat()
+                view.input.text = 'TI 是怎么描述 74HC164 的？'
+                view.send()
+            elif stage[0] == 11:
+                reply = view.history.path(view.chat_id)[-1]
+                assert reply['state'] == 'complete', reply['error']
+                assert '移位寄存器' in reply['text'] and '[来源 1](<https://example.com/74hc164>)' in reply['text']
+                assert view.history.db.execute('SELECT 1 FROM web_sources WHERE reply_id=?', (reply['id'],)).fetchone()
+                from talkapp.text_settings import ReadingConfig
+                ReadingConfig(mode='on').save()
+                view.input.text = '再搜一次，这次配套了工具'
+                view.send()
+            elif stage[0] == 12:
+                reply = view.history.path(view.chat_id)[-1]
+                assert reply['state'] == 'complete' and '根据搜索结果找到' in reply['text'], reply['error']
+                assert '没有联网工具' not in reply['text'] and 'https://example.com/74hc164' in reply['text']
+                from talkapp.text_settings import ReadingConfig
+                ReadingConfig(mode='auto').save()
+                view.history.append(view.chat_id, 'user', '记录 ZX731 校准值 4.812')
+                view.history.append(view.chat_id, 'assistant', '确认')
+                with view.history.db:
+                    view.history.db.execute("INSERT INTO memories(text,status) VALUES ('喜欢用表格作答','accepted')")
+                view.new_chat()
+                view.input.text = 'ZX731 之前怎么定的？'
+                view.send()
+            elif stage[0] == 13:
+                assert view.history.path(view.chat_id)[-1]['text'] == '背景验证通过'
+                view.new_chat()
+                view.config.memory_enabled = False
+                view.input.text = 'ZX731 关掉记忆再问'
+                view.send()
+            elif stage[0] == 14:
+                assert view.history.path(view.chat_id)[-1]['text'] == '背景验证通过'
+                from unittest.mock import Mock
+                view.android = Mock()
+                view.harness_target = lambda cid: ('mock', 'b' * 32)
+                view.observe_harness = lambda *args, **kwargs: None
+                view.input.text = '让电脑端运行测试，不改代码'
+                view.send(routed=False)
+            elif stage[0] == 15:
+                reply = view.history.path(view.chat_id)[-1]
+                assert reply['model'] == 'Harness' and '已提交' in reply['text']
+                assert delegate.call_args.args[2]['task'] == '让电脑端运行测试，不改代码'
+                view.input.text = '电脑任务进度'
+                view.send(routed=False)
+            elif stage[0] == 16:
+                assert '全部通过' in view.history.path(view.chat_id)[-1]['text']
+                assert delegate.call_count == 1 and check.call_count == 1
+                view.android = None
                 stage[0] += 1
                 app.stop()
-                print('CHAT_FLOW_OK: stream, branches, photo follow-up, local diagram, failure, cancellation, summary, Markdown, sidebar')
+                print('CHAT_FLOW_OK: stream, branches, photo follow-up, local diagram, failure, cancellation, summary, Markdown, sidebar, OpenCode Go 403, model deletion')
                 return False
             if stage[0] == 4:
                 def stop_after_delta(_):
@@ -331,7 +447,16 @@ with tempfile.TemporaryDirectory() as folder:
             app.stop()
             raise
 
-    with patch('talkapp.chat_reply.stream_reply', side_effect=fake_reply):
+    def fake_search(query):
+        assert '74HC164' in query and '配套' not in query
+        return [{'title': '74HC164', 'url': 'https://example.com/74hc164', 'text': '搜索摘要'}]
+
+    with patch('talkapp.chat_reply.stream_reply', side_effect=fake_reply), \
+            patch('talkapp.harness_collaboration.delegate', return_value={'status': '已提交，尚未确认完成'}) as delegate, \
+            patch('talkapp.harness_collaboration.check', return_value={'status': '已完成', 'answer': '全部通过'}) as check, \
+            patch('talkapp.web_tools.search_exa', side_effect=fake_search), \
+            patch('talkapp.web_tools.fetch_page', return_value={
+                'title': '74HC164', 'url': 'https://example.com/74hc164', 'text': '移位寄存器正文'}):
         Clock.schedule_interval(step, .18)
         Clock.schedule_once(lambda _: app.stop(), 15)
         try:
@@ -339,5 +464,5 @@ with tempfile.TemporaryDirectory() as folder:
         finally:
             if hasattr(app, 'chat') and not app.chat.closed:
                 app.chat.shutdown()
-    if errors or stage[0] < 9:
+    if errors or stage[0] < 17:
         raise SystemExit(f'Chat flow did not complete (stage {stage[0]})')

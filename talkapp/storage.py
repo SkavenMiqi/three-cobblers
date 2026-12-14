@@ -9,6 +9,14 @@ from datetime import datetime
 from .output_modes import DEFAULT_MODE, MODES
 
 
+# Follow the selected branch by id only: never fetch old base64 images for recall.
+ACTIVE_PATH = '''WITH RECURSIVE active(chat_id,id) AS (
+    SELECT id,active_leaf FROM chats WHERE temporary=0 AND active_leaf IS NOT NULL
+    UNION SELECT a.chat_id,m.parent_id FROM active a JOIN messages m
+    ON m.id=a.id AND m.chat_id=a.chat_id WHERE m.parent_id IS NOT NULL
+) '''
+
+
 def data_dir():
     if "ANDROID_ARGUMENT" in os.environ:
         from android.storage import app_storage_path
@@ -73,6 +81,10 @@ class Config:
         identity = (self.api_base_url.rstrip('/'), self.model)
         profiles = [item for item in profiles if (item['api_base_url'].rstrip('/'), item['model']) != identity]
         profiles.insert(0, asdict(self))
+        self._save_profiles(profiles)
+
+    @staticmethod
+    def _save_profiles(profiles):
         target = data_dir() / 'profiles.json'
         temporary = target.with_suffix('.tmp')
         temporary.write_text(json.dumps(profiles, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -81,6 +93,19 @@ class Config:
         except OSError:
             pass
         temporary.replace(target)
+
+    @classmethod
+    def delete_profile(cls, api_base_url, model):
+        identity = (api_base_url.rstrip('/'), model)
+        active = cls.load()
+        if identity == (active.api_base_url.rstrip('/'), active.model):
+            raise ValueError('请先切换到其他模型，再删除当前模型')
+        profiles = cls.profiles()
+        remaining = [item for item in profiles if (item['api_base_url'].rstrip('/'), item['model']) != identity]
+        if len(remaining) == len(profiles):
+            return False
+        cls._save_profiles(remaining)
+        return True
 
     @classmethod
     def profiles(cls):
@@ -93,6 +118,14 @@ class Config:
 
 
 class History:
+    @classmethod
+    def reader(cls, path):
+        """Independent connection for a chat worker; no migrations or writes."""
+        reader = cls.__new__(cls)
+        reader.db = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=.5)
+        reader.db.row_factory = sqlite3.Row
+        return reader
+
     def __init__(self, path=None):
         self.db = sqlite3.connect(path or data_dir() / "history.db")
         self.db.row_factory = sqlite3.Row
@@ -284,29 +317,28 @@ class History:
         with self.db:
             self.db.execute('UPDATE chats SET output_mode=? WHERE id=?', (mode, chat_id))
 
-    def memory_jobs(self):
+    def memory_jobs(self, limit=None, *, source_id=None):
         import hashlib
         jobs = []
-        for chat in self.db.execute('SELECT id,project_id FROM chats WHERE temporary=0 ORDER BY id'):
-            path = self.path(chat['id'])
-            for index, node in enumerate(path):
-                if node['role'] != 'user' or index + 1 >= len(path) or path[index + 1]['state'] != 'complete':
-                    continue
-                parsed = self.db.execute('SELECT text FROM audio_parses WHERE message_id=?', (node['id'],)).fetchone()
-                text = parsed[0] if parsed else node['text']
-                if text == '（语音消息）':
-                    continue
-                fingerprint = hashlib.sha256(text.encode()).hexdigest()
-                done = self.db.execute('SELECT fingerprint FROM memory_processed WHERE message_id=?', (node['id'],)).fetchone()
-                if not done or done[0] != fingerprint:
-                    jobs.append(dict(source_id=node['id'], chat_id=chat['id'], project_id=chat['project_id'], text=text,
-                                     fingerprint=fingerprint))
+        rows = self.db.execute(ACTIVE_PATH + '''SELECT u.id,c.id,c.project_id,coalesce(t.text,u.text),p.fingerprint
+            FROM active a JOIN messages r ON r.id=a.id AND r.chat_id=a.chat_id
+            JOIN messages u ON u.id=r.parent_id AND u.chat_id=r.chat_id JOIN chats c ON c.id=u.chat_id
+            LEFT JOIN audio_parses t ON t.message_id=u.id LEFT JOIN memory_processed p ON p.message_id=u.id
+            WHERE r.role='assistant' AND r.state='complete' AND u.role='user' AND (? IS NULL OR u.id=?)
+            ORDER BY u.id DESC''', (source_id, source_id))
+        for mid, cid, project, text, done in rows:
+            if not text.strip() or text == '（语音消息）':
+                continue
+            fingerprint = hashlib.sha256(text.encode()).hexdigest()
+            if done != fingerprint:
+                jobs.append(dict(source_id=mid, chat_id=cid, project_id=project, text=text, fingerprint=fingerprint))
+                if limit and len(jobs) >= limit:
+                    break
         return jobs
 
     def apply_memory(self, job, facts):
         # Recheck selected branch, deletion, completion and changed transcript.
-        current = next((item for item in self.memory_jobs() if item['source_id'] == job['source_id']), None)
-        if not current or current['fingerprint'] != job['fingerprint']:
+        if self.memory_jobs(source_id=job['source_id']) != [job]:
             return False
         with self.db:
             self.db.execute('DELETE FROM long_memory WHERE source_id=?', (job['source_id'],))
@@ -317,19 +349,45 @@ class History:
             self.db.execute('INSERT OR REPLACE INTO memory_processed VALUES (?,?)', (job['source_id'], job['fingerprint']))
         return True
 
-    def long_memories(self, chat_id, query='', budget=3500):
+    def edit_long_memory(self, memory_id, text):
+        with self.db:
+            self.db.execute('UPDATE long_memory SET text=?,operation=? WHERE id=?',
+                            (text.strip() if text else '', 'set' if text else 'forget', memory_id))
+
+    def superseded_sources(self):
+        """Avoid resurfacing an obsolete exchange through verbatim history search."""
+        latest, blocked = set(), set()
+        for row in self.db.execute(ACTIVE_PATH + '''SELECT l.* FROM long_memory l JOIN active a ON a.id=l.source_id
+                ORDER BY l.source_id DESC,l.id DESC'''):
+            key = (row['category'], row['semantic_key'], row['scope'])
+            if key in latest or row['operation'] == 'forget':
+                blocked.add(row['source_id'])
+            latest.add(key)
+        blocked.update(row[0] for row in self.db.execute("SELECT source_id FROM memories WHERE status='rejected' AND source_id IS NOT NULL"))
+        return blocked
+
+    def long_memories(self, chat_id, query='', budget=3500, *, confirmed=True):
         from .memory import terms
-        valid = {node['id'] for chat in self.db.execute('SELECT id FROM chats WHERE temporary=0') for node in self.path(chat[0])}
+        if self.is_temporary(chat_id):
+            return []
         project = self.project(chat_id)
         project_id = project['id'] if project else -1
         latest = {}
-        for row in self.db.execute('SELECT * FROM long_memory ORDER BY source_id,id'):
-            if row['source_id'] not in valid or (row['scope'] and row['scope'] != project_id):
+        for row in self.db.execute(ACTIVE_PATH + '''SELECT l.* FROM long_memory l JOIN active a ON a.id=l.source_id
+                JOIN chats c ON c.id=a.chat_id WHERE l.scope=0 OR l.scope=c.project_id ORDER BY l.source_id,l.id'''):
+            if row['scope'] and row['scope'] != project_id:
                 continue
             latest[(row['category'], row['semantic_key'], row['scope'])] = dict(row)
-        values = [dict(item, key=item['semantic_key']) for item in latest.values() if item['operation'] == 'set']
+        rejected = {item['text'] for item in self.memories('rejected')}
+        values = [dict(item, key=item['semantic_key']) for item in latest.values()
+                  if item['operation'] == 'set' and item['text'] not in rejected]
+        if confirmed:
+            values.extend(dict(item, category='confirmed', key='用户确认') for item in self.memories('accepted'))
         tokens = set(terms(query))
-        values.sort(key=lambda item: (item['category'] == 'user', len(tokens & set(terms(item['text']))), item['source_id']), reverse=True)
+        def rank(item):
+            hits = tokens & set(terms(item['key'] + ' ' + item['text']))
+            return (bool(hits), len(hits), item['category'] in ('confirmed', 'user'), item['source_id'] or 0)
+        values.sort(key=rank, reverse=True)
         selected, size, seen = [], 0, set()
         for item in values:
             normalized = ''.join(item['text'].lower().split())
@@ -505,16 +563,46 @@ class History:
             self.db.execute('DELETE FROM project_steps WHERE chat_id=? AND id=?', (chat_id, step_id))
             return True
 
+    def delete_steps(self, chat_id, ids):
+        from .progress_sync import step_key
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 24
+                or any(type(item) is not int for item in ids) or len(set(ids)) != len(ids)):
+            raise ValueError('请提供 1–24 个不同的实际步骤 ID')
+        with self.db:
+            self.db.execute('UPDATE project_steps SET position=position WHERE chat_id=? AND 0', (chat_id,))
+            steps = {step['id']: step for step in self.steps(chat_id)}
+            if not all(item in steps for item in ids):
+                raise ValueError('部分步骤已不存在或不属于当前对话，未删除任何步骤；请重新查询进度')
+            deleted = [{'id': item, 'title': steps[item]['title']} for item in ids]
+            self.db.executemany('INSERT OR IGNORE INTO deleted_steps VALUES (?,?)',
+                                [(chat_id, step_key(step['title'])) for step in deleted])
+            self.db.executemany('DELETE FROM project_steps WHERE chat_id=? AND id=?',
+                                [(chat_id, item) for item in ids])
+        return deleted
+
     def deleted_step_keys(self, chat_id):
         return [row[0] for row in self.db.execute('SELECT key FROM deleted_steps WHERE chat_id=? ORDER BY key', (chat_id,))]
 
     def move_step(self, chat_id, step_id, number):
-        ids = [step['id'] for step in self.steps(chat_id)]
-        if type(step_id) is not int or step_id not in ids or type(number) is not int or not 1 <= number <= len(ids):
-            raise ValueError('当前对话找不到该步骤或目标序号')
-        ids.remove(step_id)
-        ids.insert(number - 1, step_id)
-        self.reorder_steps(chat_id, ids)
+        self.move_steps(chat_id, [step_id], number)
+
+    def move_steps(self, chat_id, ids, number):
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 24
+                or any(type(item) is not int for item in ids) or len(set(ids)) != len(ids)):
+            raise ValueError('请提供 1–24 个不同的实际步骤 ID，不能用界面序号代替')
+        with self.db:
+            self.db.execute('UPDATE project_steps SET position=position WHERE chat_id=? AND 0', (chat_id,))
+            steps = {step['id']: step for step in self.steps(chat_id)}
+            if not set(ids) <= steps.keys():
+                raise ValueError('找不到当前对话中的步骤 ID，请重新查询进度')
+            remaining = [item for item in steps if item not in ids]
+            if type(number) is not int or not 1 <= number <= len(remaining) + 1:
+                raise ValueError(f'移动后第一项的目标序号应为 1–{len(remaining) + 1}')
+            remaining[number - 1:number - 1] = ids
+            self.db.executemany('UPDATE project_steps SET position=? WHERE id=? AND chat_id=?',
+                                [(index, item, chat_id) for index, item in enumerate(remaining)])
+            return [{'id': item, 'number': index, 'title': steps[item]['title']}
+                    for index, item in enumerate(ids, number)]
 
     def reorder_steps(self, chat_id, ids, *, summary=None):
         with self.db:

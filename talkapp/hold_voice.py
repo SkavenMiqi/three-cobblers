@@ -9,6 +9,7 @@ import wave
 from kivy.clock import Clock
 from kivy.utils import platform
 from .storage import data_dir
+from . import theme
 
 
 def audio_message(data, format):
@@ -55,7 +56,8 @@ class HoldVoice:
         self.recording = True
         self.stop = threading.Event()
         self.button.text = '[font=Symbols]●[/font]'
-        self.button.background_color = (1, .2, .06, 1)
+        self.button.background_color = theme.DANGER
+        self.button.color = theme.CHASSIS
         self.chat.notice('正在录音 · 松开发送（最长60秒）')
         if platform == 'android':
             try:
@@ -121,8 +123,9 @@ class HoldVoice:
 
     def reset(self):
         self.recording = False
-        self.button.text = '[font=Symbols]♪[/font]'
-        self.button.background_color = (.105, .112, .118, 1)
+        self.button.text = ''
+        self.button.background_color = theme.METAL_DARK
+        self.button.color = theme.VFD_CYAN
 
     def finish(self, data, format):
         self.reset()

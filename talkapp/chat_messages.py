@@ -7,7 +7,7 @@ from weakref import ref
 from kivy.clock import Clock, mainthread
 from kivy.core.clipboard import Clipboard
 from kivy.metrics import dp
-from kivy.animation import Animation
+from utils import fx
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.image import Image
 from kivy.uix.popup import Popup
@@ -148,7 +148,7 @@ class MessageListMixin:
     def jump_bottom(self):
         self.follow = True
         rows = self.history.path(self.chat_id)
-        if rows and (not self.visible_message_ids or self.visible_message_ids[-1] != rows[-1]['id']):
+        if self.harness_reports_dirty or (rows and (not self.visible_message_ids or self.visible_message_ids[-1] != rows[-1]['id'])):
             self.render()
         self.bottom()
 
@@ -168,6 +168,15 @@ class MessageListMixin:
             if index is not None:
                 start = max(0, index - self.MESSAGE_PAGE_SIZE // 2)
         end = min(total, start + self.MESSAGE_PAGE_SIZE)
+        reports = []
+        if self.android:
+            self.harness_reports_dirty = end != total
+            lower = rows[start]['created'] if start else None
+            upper = rows[end]['created'] if end < total else None
+            reports = [report for report in reversed(self.harness_reports(limit=50))
+                       if (lower is None or report[2] >= lower) and (upper is None or report[2] < upper)]
+            reports.sort(key=lambda report: report[2])
+        report_index = 0
         rows = rows[start:end]
         self.visible_message_ids = [row['id'] for row in rows]
         if start:
@@ -182,6 +191,9 @@ class MessageListMixin:
         self.reply_label = None
         previous_day = None
         for node in rows:
+            while report_index < len(reports) and reports[report_index][2] < node['created']:
+                self.add_harness_report(*reports[report_index])
+                report_index += 1
             moment = local_time(node['created'])
             day = moment.strftime('%Y-%m-%d') if moment else '时间未知'
             if day != previous_day:
@@ -211,6 +223,7 @@ class MessageListMixin:
                 box.add_widget(display)
             if node['state'] == 'generating':
                 self.reply_label = content
+                fx.reveal(box, dy=-6)
             self.add_actions(box, node)
             actions = self.history.db.execute('SELECT * FROM action_log WHERE reply_id=? ORDER BY id', (node['id'],)).fetchall()
             if actions:
@@ -222,6 +235,8 @@ class MessageListMixin:
             if focus_id == node['id']:
                 self.follow = False
                 Clock.schedule_once(lambda _, target=box: self.scroll.scroll_to(target, padding=dp(12), animate=False), .2)
+        for report in reports[report_index:]:
+            self.add_harness_report(*report)
         if end < total:
             later = button('查看后续消息 ›', lambda: self.message_page(end),
                            tone='ghost', size_hint_y=None, height=dp(40))
@@ -312,7 +327,7 @@ class MessageListMixin:
         header = BoxLayout(size_hint_y=None, height=dp(24) * appearance.font_scale, spacing=dp(4))
         role = '你' if node['role'] == 'user' else (node['model'] or 'AI')
         who = label(role)
-        who.font_size = dp(11) * appearance.font_scale
+        who.font_size = dp(12) * appearance.font_scale
         who.shorten = True
         who.shorten_from = 'right'
         who.color = theme.VFD_BLUE if node['role'] == 'user' else theme.VFD_CYAN
@@ -332,7 +347,7 @@ class MessageListMixin:
                 meta.color = theme.VFD_ORANGE if node['state'] in ('failed', 'interrupted') else theme.TEXT_SECONDARY
                 box.add_widget(meta)
             if node['error']:
-                problem = label(node['error'], size_hint_y=None, height=dp(36))
+                problem = message(node['error'])
                 problem.font_size = dp(11) * appearance.font_scale
                 problem.color = theme.VFD_ORANGE
                 box.add_widget(problem)
@@ -507,6 +522,9 @@ class MessageListMixin:
             return self.notice('请先停止当前回答')
         if not node['parent_id']:
             return
+        if node['model'] == 'Harness':
+            from .harness_collaboration import STATUS_NAME
+            return self.start_reply(node['parent_id'], direct=STATUS_NAME)
         self.start_reply(node['parent_id'])
 
     def delete_message(self, node):
@@ -542,14 +560,14 @@ class MessageListMixin:
         if self.busy:
             return self.notice("请先停止当前回答")
         body = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(12), size_hint_x=None, width=dp(340))
-        surface(body, theme.CHASSIS)
+        fx.chassis(body)
         search = field(hint_text='搜索标题与全部消息', multiline=False, size_hint_y=None, height=dp(44))
         body.add_widget(search)
-        body.add_widget(button('＋ 新对话', lambda: (popup.dismiss(), self.new_chat()), size_hint_y=None, height=dp(40)))
+        body.add_widget(button('＋ 新对话', lambda: (popup.dismiss(), self.new_chat()), accent=True, size_hint_y=None, height=dp(44)))
         scroll = ScrollView()
         listing = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(6))
         listing.bind(minimum_height=listing.setter("height"))
-        popup = ModalView(size_hint=(1, 1), background='', background_color=(0, 0, 0, .65))
+        popup = ModalView(size_hint=(1, 1), background='', background_color=(0, 0, 0, 0), overlay_color=theme.OVERLAY)
         layout = BoxLayout()
         layout.add_widget(body)
         dismiss = button('', popup.dismiss)
@@ -569,9 +587,15 @@ class MessageListMixin:
                 day = updated.strftime('%Y-%m-%d') if updated else '时间未知'
                 category = '置顶' if chat['pinned'] else ('今天' if day == date.today().isoformat() else day)
                 if category != group:
-                    listing.add_widget(label(category, size_hint_y=None, height=dp(26)))
+                    heading = label(category, size_hint_y=None, height=dp(30))
+                    heading.font_size = dp(12) * appearance.font_scale
+                    heading.color = theme.TEXT_PRIMARY
+                    listing.add_widget(heading)
                     group = category
-                row = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(66), spacing=dp(1), padding=[dp(4), dp(3)])
+                row = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(72), spacing=dp(1), padding=[dp(4), dp(3)])
+                surface(row, theme.PANEL)
+                if cid == self.chat_id:
+                    fx.surface(row, 'glass', theme.VFD_CYAN, cut=6)
                 def select(chat_id=cid):
                     self.persist_draft()
                     self.draft_event.cancel()
@@ -585,9 +609,10 @@ class MessageListMixin:
                         self.history.select(match['id'])
                     self.render(focus_id=match['id'] if match else None)
                     popup.dismiss()
-                title_row = BoxLayout(size_hint_y=None, height=dp(32))
+                title_row = BoxLayout(size_hint_y=None, height=dp(42))
                 title_button = button(title, select)
                 title_button.halign = 'left'
+                title_button.valign = 'middle'
                 title_button.shorten = True
                 title_button.shorten_from = 'right'
                 title_button.bind(size=lambda w, s: setattr(w, 'text_size', (max(1, s[0] - dp(12)), s[1])))
@@ -603,6 +628,7 @@ class MessageListMixin:
                 row.add_widget(title_row)
                 stamp = label('更新于 ' + timestamp(chat['updated'], full=True), size_hint_y=None, height=dp(22))
                 stamp.font_size = dp(11) * appearance.font_scale
+                stamp.padding = (dp(6), 0)
                 stamp.color = theme.TEXT_MUTED
                 row.add_widget(stamp)
                 listing.add_widget(row)
@@ -612,8 +638,7 @@ class MessageListMixin:
         body.add_widget(scroll)
         body.add_widget(button("关闭", popup.dismiss, size_hint_y=None, height=dp(44)))
         popup.open()
-        body.opacity = 0
-        Animation(opacity=1, duration=.15).start(body)
+        fx.reveal(body, dx=-24)
 
     def rename(self, cid, title, parent):
         body = BoxLayout(orientation="vertical", spacing=dp(8))

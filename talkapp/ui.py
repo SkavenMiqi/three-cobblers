@@ -90,7 +90,8 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
             except OSError:
                 pass  # Setup export must not prevent the app from opening.
             self.android = AndroidInput(self.attach_image, self.receive_voice, self.notice, self.android_document, self.android_backup)
-            self.harness_observe_event = Clock.schedule_interval(self.sync_current_harness, 5)
+            self.harness_inbox_ready = False
+            self.harness_observe_event = Clock.schedule_interval(self.sync_current_harness, 2)
         top = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4), padding=[dp(10), dp(3)])
         surface(top, theme.PANEL_RAISED, theme.METAL_LIGHT)
         fx.surface(top, 'panel', theme.VFD_BLUE, cut=5)
@@ -98,7 +99,7 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
                                 font_size=dp(12), size_hint_x=None, width=dp(18))
         top.add_widget(self.status_dot)
         self.status = MarqueeLabel(text='找不到 Harness' if self.android else self.config.model,
-                                  size_hint_x=1, font_size=dp(11), color=theme.TEXT_MUTED)
+                                  size_hint_x=1, font_size=dp(12), color=theme.TEXT_MUTED)
         top.add_widget(self.status)
         # Model selection is available by tapping the model label; fewer permanent tools.
         self.status.bind(on_touch_down=lambda w, touch: self.model_label_touch(w, touch))
@@ -128,8 +129,9 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.shortcuts = shortcuts
         self.scroll = ScrollView(do_scroll_x=False)
         self.scroll.bind(on_touch_down=self.reading_scroll)
-        self.messages = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=[dp(12), dp(8)])
+        self.messages = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(12), padding=[dp(12), dp(10)])
         self.messages.bind(minimum_height=self.messages.setter("height"))
+        self.harness_reports_dirty = False
         self.scroll.add_widget(self.messages)
         self.add_widget(self.scroll)
         self.attachment = button("", self.preview_files, size_hint_y=None, height=0, opacity=0)
@@ -138,15 +140,20 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
                                              font_size=dp(12) * appearance.font_scale,
                                              color=theme.VFD_CYAN, inset=dp(12))
         self.progress_button.bind(on_release=lambda *_: self.open_progress())
+        surface(self.progress_button, theme.DISPLAY_GLASS, theme.HAIRLINE, top=True)
         self.add_widget(self.progress_button)
         controls = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(6), padding=[dp(10), dp(7)])
         surface(controls, theme.PANEL, theme.METAL_LIGHT, top=True)
         fx.surface(controls, 'panel', theme.VFD_BLUE, cut=4)
         image_button = button("[font=Symbols]+[/font]", self.attachment_menu, markup=True, size_hint_x=None, width=dp(44))
         image_button.background_color, image_button.color = theme.METAL_DARK, theme.VFD_ORANGE
+        image_button.font_size = dp(21)
         controls.add_widget(image_button)
-        voice_button = button("[font=Symbols]♪[/font]", lambda: None, markup=True, size_hint_x=None, width=dp(44))
+        voice_button = button('', lambda: None, markup=True, size_hint_x=None, width=dp(44))
+        from .widgets import microphone_icon
+        microphone_icon(voice_button)
         voice_button.background_color, voice_button.color = theme.METAL_DARK, theme.VFD_CYAN
+        voice_button.font_size = dp(19)
         controls.add_widget(voice_button)
         from .hold_voice import HoldVoice
         self.hold_voice = HoldVoice(self, voice_button)
@@ -154,12 +161,13 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         # Keep the bottom strip anchored when typing wraps or inserts newlines.
         # TextInput scrolls its own content to keep the cursor visible.
         self.input = TextInput(multiline=True, font_size=dp(14) * appearance.font_scale, foreground_color=theme.TEXT_PRIMARY,
-                               background_normal="", background_color=theme.DISPLAY_GLASS,
+                               background_normal="", background_active="", background_color=theme.DISPLAY_GLASS,
                                cursor_color=theme.VFD_CYAN, padding=[dp(10), dp(6)],
                                hint_text="输入消息…", hint_text_color=theme.TEXT_MUTED)
         controls.add_widget(self.input)
         self.send_button = button("[font=Symbols]↑[/font]", self.send, markup=True, size_hint_x=None, width=dp(48))
         self.send_button.background_color, self.send_button.color = theme.VFD_BLUE, (.05, .05, .08, 1)
+        self.send_button.font_size = dp(21)
         controls.add_widget(self.send_button)
         self.add_widget(controls)
         self.draft_event = Clock.create_trigger(self.persist_draft, .6)
@@ -262,7 +270,7 @@ class ChatView(HarnessMixin, WorkspaceMixin, ProgressMixin, AttachmentMixin, Mes
         self.action_sheet('工作台', [
             ('字体大小', self.font_settings), ('模型与多模型协作', self.switch_model),
             ('设置与数据', lambda: self.action_sheet('设置与数据', [('模型接口与外观', self.settings), ('联网与后台模型', self.text_options),
-                ('用量统计', self.usage_view), ('上下文与能力', self.context_view),
+                ('用量统计', self.usage_view), ('上下文与能力', self.context_view), ('个人记忆', self.memory_manager),
                 *([('局域网设备配对', self.open_lan_pairing)] if not self.android else []),
                 *([('OpenCode 本机桥接', self.open_mcp_bridge)] if platform == 'win' else []),
                 ('备份恢复', self.backup_settings), ('导出对话', self.export_chat)])),

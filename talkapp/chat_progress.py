@@ -25,6 +25,7 @@ class ProgressMixin:
         current = current or next((item for item in values if not item['done']), None)
         suffix = ' · ' + current['title'] if current else ''
         self.progress_button.text = f'进度 {completed}/{len(values)}' + suffix
+        self.progress_button.set_progress(completed, len(values))
 
     def refresh_output_mode(self):
         if self.output_slider is not None:
@@ -137,7 +138,7 @@ class ProgressMixin:
                 toggle.color = theme.LED_GREEN if item['done'] else theme.TEXT_MUTED
                 row.add_widget(toggle)
                 caption = f"{index}. {item['title']}" + (' · 当前' if item['active'] else '')
-                step = button(caption, lambda value=item: details(value))
+                step = button(caption, lambda value=item: details(value), tone='ghost')
                 step.shorten = True
                 step.shorten_from = 'right'
                 step.halign = 'left'
@@ -147,6 +148,9 @@ class ProgressMixin:
                     step.color, step.background_color = theme.TEXT_MUTED, (0, 0, 0, 0)
                 else:
                     step.color = theme.VFD_ORANGE if item['active'] else theme.VFD_CYAN
+                    surface(row, theme.PANEL_RAISED)
+                    if item['active']:
+                        fx.surface(row, 'glass', theme.VFD_ORANGE, cut=5)
                 row.add_widget(step)
                 listing.add_widget(row)
         def change(item):

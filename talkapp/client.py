@@ -6,9 +6,20 @@ import json
 import ssl
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 import certifi
 from PIL import Image, ImageOps
+
+
+OPENCODE_GO_BASE = 'https://opencode.ai/inference/go/openai/v1'
+
+
+def provider_base(base):
+    base = base.rstrip('/').removesuffix('/chat/completions')
+    if base in ('https://opencode.ai/zen/go', 'https://opencode.ai/inference/go'):
+        return OPENCODE_GO_BASE
+    return base
 
 
 def image_data(path):
@@ -88,15 +99,17 @@ def cached_input_tokens(usage):
 
 
 def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False, task='chat', on_usage=None,
-                 tools=None, on_tools=None, api_messages=None):
+                 tools=None, on_tools=None, api_messages=None, session_id=None):
     config.validate()
-    base = config.api_base_url.rstrip("/")
-    # A versioned or provider-specific base is preserved (e.g. /zen/go).
-    if not base.endswith("/chat/completions"):
-        if base.count("/") == 2:
-            base += "/v1"
-        base += "/chat/completions"
+    base = provider_base(config.api_base_url)
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    opencode_go = base == OPENCODE_GO_BASE
+    if opencode_go:
+        headers['User-Agent'] = 'TalkApp/1.0'
+        headers['x-opencode-session'] = session_id or 'ses_' + uuid4().hex
+    if base.count('/') == 2 and not config.api_base_url.rstrip('/').endswith('/chat/completions'):
+        base += '/v1'
+    base += '/chat/completions'
     if "xiaomimimo" in urllib.parse.urlparse(base).hostname.lower():
         headers["api-key"] = config.api_key
     else:
@@ -163,6 +176,21 @@ def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False,
                     text += delta
                     on_delta(text)
     except urllib.error.HTTPError as exc:
+        if opencode_go and exc.code == 403:
+            try:
+                payload = json.loads(exc.read(8192))
+                error = payload.get('error') if isinstance(payload, dict) else None
+                if isinstance(error, dict):
+                    message = error.get('message') or error.get('type') or error.get('code')
+                elif isinstance(payload, dict):
+                    message = payload.get('message') or error
+                else:
+                    message = None
+            except (ValueError, AttributeError, OSError):
+                message = None
+            if isinstance(message, str) and message.strip():
+                detail = ' '.join(message.replace(config.api_key, '[已隐藏]').split())[:240]
+                raise ValueError(f'API 403：{detail}') from None
         if exc.code == 400:
             try:
                 error = json.loads(exc.read(8192)).get('error', {})

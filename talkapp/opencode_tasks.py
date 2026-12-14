@@ -29,6 +29,8 @@ def api(cli, method, path, body=None, *, timeout=20):
                             timeout=timeout, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         raise ValueError('OpenCode V2 本机服务请求失败，请检查服务、模型和权限设置')
+    if path.endswith('/reply') and not result.stdout.strip():
+        return None  # HTTP 204 on a successful permission reply.
     return json.loads(result.stdout)
 
 

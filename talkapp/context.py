@@ -144,6 +144,10 @@ def fit_tool_round(config, messages, tools):
     current = max(i for i, msg in enumerate(rest) if msg['role'] == 'user')
     candidates = [i for i in range(current + 1) if rest[i]['role'] == 'user']
     for i in candidates:
+        # The context block is inserted immediately before the current question.
+        # Keep it even on a new chat, where it precedes the very first user row.
+        while i and rest[i - 1]['role'] == 'system':
+            i -= 1
         for cap in (None, 1800, 600, 160):
             wire = [first, *[dict(msg, content=msg['content'][:cap] + '\n[工具结果节选]')
                              if cap and msg['role'] == 'tool' and len(msg['content']) > cap else msg
@@ -154,6 +158,16 @@ def fit_tool_round(config, messages, tools):
             except ValueError:
                 pass
     request_budget(config, wire, tools)
+
+
+def prepare_tool_round(config, messages, tools):
+    try:
+        return config, fit_tool_round(config, messages, tools)
+    except ValueError:
+        if config.max_output_tokens <= 512:
+            raise
+        reduced = replace(config, max_output_tokens=512)
+        return reduced, fit_tool_round(reduced, messages, tools)
 
 
 @dataclass
