@@ -6,7 +6,7 @@
 
 **在手机上聊清思路，记住项目进度，把需要电脑的工作交给 OpenCode。**
 
-[下载 Android 版 v1.0.4](https://github.com/SkavenMiqi/three-cobblers/releases/download/v1.0.4/talkapp-1.0.4-arm64-v8a-debug.apk) · [快速上手](docs/quick-start.md) · [版本记录](https://github.com/SkavenMiqi/three-cobblers/releases)
+[下载 Android 版 v1.0.4](https://github.com/SkavenMiqi/TalkApp/releases/download/v1.0.4/talkapp-1.0.4-arm64-v8a-debug.apk) · [快速上手](docs/quick-start.md) · [版本记录](https://github.com/SkavenMiqi/TalkApp/releases)
 
 Android 8.0+ · ARM64 · 自选模型 · 电脑协作可选
 

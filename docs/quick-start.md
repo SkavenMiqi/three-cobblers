@@ -2,7 +2,7 @@
 
 ## 安装并配置模型
 
-1. 在 [GitHub Releases](https://github.com/SkavenMiqi/three-cobblers/releases/latest) 下载最新的 ARM64 APK，适用于 Android 8.0 及以上。安卓若提示安装来源权限，可针对用于打开 APK 的浏览器或文件管理器授权。
+1. 在 [GitHub Releases](https://github.com/SkavenMiqi/TalkApp/releases/latest) 下载最新的 ARM64 APK，适用于 Android 8.0 及以上。安卓若提示安装来源权限，可针对用于打开 APK 的浏览器或文件管理器授权。
 2. 打开「⋮ → 设置与数据 → 模型接口与外观」，填写 OpenAI 兼容服务商的接口地址、自己的 API Key 和模型 ID，保存。图片、语音和进度工具分别需要模型和服务商支持相应功能。
 3. 回到首页，在底部输入框发送消息。API 请求由你配置的服务商计费；「设置与数据 → 用量统计」只显示当天累计 tokens 和有记录时的估算费用。
 

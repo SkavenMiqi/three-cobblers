@@ -1,6 +1,6 @@
 # Android 调试包 1.0.0
 
-产物：`bin/talkapp-1.0.0-arm64-v8a-debug.apk`。面向用户的 APK 发布在 [GitHub Releases](https://github.com/SkavenMiqi/three-cobblers/releases/tag/v1.0.0)。
+产物：`bin/talkapp-1.0.0-arm64-v8a-debug.apk`。面向用户的 APK 发布在 [GitHub Releases](https://github.com/SkavenMiqi/TalkApp/releases/tag/v1.0.0)。
 包名 `org.skaven.talkapp`，minSdk26（Android8.0），targetSdk35，arm64-v8a。
 该产物使用 Android 调试签名；不是应用商店签名包。
 
