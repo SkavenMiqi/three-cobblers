@@ -46,6 +46,8 @@ TOOLS = [
 
 def chat_tools(text, *, has_progress=False):
     """Offer capabilities needed for this turn; explicit project edits retain all tools."""
+    if '记忆' in text and re.search('合并|整理|去重', text) and not re.search('步骤|进度|目标', text):
+        return [tool for tool in TOOLS if tool['function']['name'] in ('search_current_chat', 'search_history')]
     if re.search(r'进度|步骤|目标|排序|顺序|顺延|移到|删除|删掉|合并|折叠|勾选|添加|新增|重命名|项目|资料库|工具|方法|保存|修改|换到|调整|记住|记录|笔记|交换|互换', text):
         return TOOLS
     names = {'search_current_chat', 'search_history'}

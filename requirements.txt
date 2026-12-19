@@ -9,6 +9,7 @@ beautifulsoup4
 pypdf
 python-docx
 cryptography
+PyJWT==2.15.1
 pygments
 qrcode==8.2
 schemdraw==0.21

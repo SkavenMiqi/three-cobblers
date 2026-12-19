@@ -43,8 +43,13 @@ class Config:
     output_price: float = 0.0
 
     @property
+    def uses_chatgpt(self):
+        from .openai_plan import PLAN
+        return not self.api_key and self.api_base_url == PLAN
+
+    @property
     def is_configured(self):
-        return bool(self.api_key and self.api_base_url and self.model)
+        return bool((self.api_key or self.uses_chatgpt) and self.api_base_url and self.model)
 
     @classmethod
     def load(cls):
@@ -59,7 +64,11 @@ class Config:
         local = url.hostname in ('localhost', '127.0.0.1', '::1')
         if (url.scheme != "https" and not (url.scheme == 'http' and local)) or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("API 地址必须使用 HTTPS（本机接口允许 HTTP），且不含账号和查询参数")
-        if not self.api_key.strip() or not self.model.strip():
+        if self.uses_chatgpt:
+            from .openai_plan import connected
+            if not connected() or not self.model.strip():
+                raise ValueError('请登录 ChatGPT 并选择订阅模型')
+        elif not self.api_key.strip() or not self.model.strip():
             raise ValueError("请填写 API Key 和模型名称")
         if not isinstance(self.context_tokens, int) or not 4000 <= self.context_tokens <= 1000000:
             raise ValueError('上下文预算需为 4000–1000000 tokens')

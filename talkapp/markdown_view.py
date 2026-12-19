@@ -10,7 +10,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.codeinput import CodeInput
-from kivy.utils import escape_markup
+from kivy.utils import escape_markup, platform
 from PIL import ImageFont
 
 from . import theme
@@ -39,13 +39,55 @@ def _needs_symbol_font(char):
     return bool(glyph.getbbox()) and bytes(glyph) != symbols_missing
 
 
+_MATH_SYMBOLS = {
+    'alpha': 'α', 'beta': 'β', 'gamma': 'γ', 'delta': 'δ', 'Delta': 'Δ', 'theta': 'θ',
+    'mu': 'μ', 'pi': 'π', 'omega': 'ω', 'Omega': 'Ω', 'tau': 'τ', 'phi': 'φ',
+    'times': '×', 'cdot': '·', 'approx': '≈', 'pm': '±', 'leq': '≤', 'geq': '≥',
+    'neq': '≠', 'rightarrow': '→', 'infty': '∞',
+}
+_SUB_LETTERS = str.maketrans('ᵢᵣᵤᵥᵦᵧᵨᵩᵪ', 'iruvβγρφχ')
+
+
+def _script(operator, value):
+    tag = 'sub' if operator == '_' else 'sup'
+    return f'[{tag}]{value}[/{tag}]'
+
+
+def _math_text(text):
+    # The input is already escaped. Keep code, filenames and link targets literal.
+    def formula(match):
+        body = next(group for group in match.groups() if group is not None)
+        if match[0].startswith('$') and re.search(r'[\u4e00-\u9fff]', body) and not re.search(r'[_^\\]', body):
+            return match[0]
+        body = re.sub(r'\\([A-Za-z]+)', lambda m: _MATH_SYMBOLS.get(m[1], m[0]), body)
+        body = re.sub(r'\\(?:mathrm|text|mathit)\{([^{}]+)\}', r'\1', body)
+        if '\\' in body.replace(r'\_', ''):
+            return match[0]  # Unsupported LaTeX: preserve the expression intact.
+        return re.sub(r'([_^])(?:\{([^{}]+)\}|([a-zA-Z0-9α-ωΑ-Ω]))',
+                      lambda m: _script(m[1], m[2] or m[3]), body.replace(r'\_', '_'))
+
+    text = re.sub(r'\\\((.+?)\\\)|\\&bl;(.+?)\\&br;|\$\$(.+?)\$\$|(?<!\$)\$(?!\s)([^$]+?)(?<!\s)\$(?![\d$])',
+                  formula, text)
+    text = re.sub(r'(?<=[a-zA-Z0-9α-ωΑ-Ω])\\?([_^])\{([a-zA-Z0-9α-ωΑ-Ω+−-]+)\}',
+                  lambda m: _script(m[1], m[2]), text)
+    text = re.sub(r'(?<![a-zA-Z0-9_./])([hHIVURCLPQivurg])\\?_([a-zA-Z0-9]{1,4})(?![a-zA-Z0-9_]|\.[a-zA-Z])',
+                  lambda m: m[1] + _script('_', m[2]), text)
+    return re.sub('[ᵢᵣᵤᵥᵦᵧᵨᵩᵪ]+', lambda m: _script('_', m[0].translate(_SUB_LETTERS)), text)
+
+
 def inline(text):
     text = escape_markup(text)
     # Preserve escaped user markup: only our generated tags are interpreted.
     text = re.sub(r'\*\*(.+?)\*\*', r'[b]\1[/b]', text)
-    text = re.sub(r'`([^`]+)`', r'[color=33ccff]\1[/color]', text)
     text = re.sub(r'&bl;([^\n]+?)&br;\((?:<(https?://[^\s<>]+)>|(https?://[^\s)]+))\)',
                   lambda match: f'[ref={match[2] or match[3]}][color=33ccff]{match[1]}[/color][/ref]', text)
+    chunks = re.split(r'(`[^`]+`|\[[^\]]*\]|https?://[^\s\[]+)', text)
+    for i, chunk in enumerate(chunks):
+        if i % 2 == 0:
+            chunks[i] = _math_text(chunk)
+        elif chunk.startswith('`'):
+            chunks[i] = f'[color=33ccff]{chunk[1:-1]}[/color]'
+    text = ''.join(chunks)
     # Split out generated tags so only visible text is checked, never link targets.
     parts = re.split(r'(\[[^\]]*\])', text)
     for index in range(0, len(parts), 2):
@@ -85,6 +127,10 @@ class MarkdownView(BoxLayout):
         super().__init__(orientation='vertical', size_hint_y=None, spacing=dp(6), **kwargs)
         self.bind(minimum_height=self.setter('height'))
         for kind, value, language in blocks(text):
+            if platform == 'android' and kind == 'code' and language.lower() in ('math', 'latex', 'tex') and len(value) <= 12000:
+                from .formulas import Formula
+                self.add_widget(Formula(value.strip()))
+                continue
             if kind == 'code':
                 header = Label(text=language or '代码', size_hint_y=None, height=dp(28),
                                font_size=dp(11), color=theme.VFD_CYAN)
@@ -128,6 +174,9 @@ class MarkdownView(BoxLayout):
             grid.bind(minimum_height=grid.setter('height'))
             for index, row in enumerate(rows):
                 for cell in (row + [''] * columns)[:columns]:
+                    if platform == 'android' and ('\\' in cell or '$' in cell):
+                        grid.add_widget(MarkdownView(cell.strip()))
+                        continue
                     value = Label(text=inline(cell.strip()), markup=True, bold=index == 0,
                                   size_hint_y=None, halign='left', valign='top', font_size=dp(14) * appearance.font_scale,
                                   color=theme.VFD_CYAN if index == 0 else theme.TEXT_PRIMARY)
@@ -138,8 +187,19 @@ class MarkdownView(BoxLayout):
             if end < len(lines):
                 self.add_text('\n'.join(lines[end:]))
             return
+        if platform == 'android' and ('\\' in text or '$' in text):
+            from .formulas import Formula, segments
+            for math, part in segments(text):
+                if math:
+                    self.add_widget(Formula(part))
+                else:
+                    self.add_lines(part.splitlines())
+            return
+        self.add_lines(lines)
+
+    def add_lines(self, lines):
         rendered = []
-        for line in text.splitlines():
+        for line in lines:
             heading = re.match(r'^(#{1,6})\s+(.+)', line)
             if heading:
                 size = 21 if len(heading[1]) == 1 else 17

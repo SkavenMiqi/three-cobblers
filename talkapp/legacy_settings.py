@@ -18,6 +18,10 @@ from kivy.clock import Clock
 from kivy.utils import escape_markup
 from .client import OPENCODE_GO_BASE, provider_base, stream_reply
 
+from . import openai_plan
+
+PLAN_NAME = 'OpenAI 订阅'
+
 # 供应商预设：name -> {"base":..., "models":[...]}；None 表示自定义
 PROVIDERS = {
     "DeepSeek": {"base": "https://api.deepseek.com",
@@ -30,6 +34,7 @@ PROVIDERS = {
                             "mimo-v2.5": "mimo-v2.5 [图/音/视]"}},
     "OpenAI": {"base": "https://api.openai.com/v1",
                "models": ["gpt-4.1", "gpt-4.1-mini", "gpt-4o"]},
+    PLAN_NAME: {"base": openai_plan.PLAN, "models": []},
     "通义千问": {"base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
                  "models": ["qwen-plus", "qwen-turbo", "qwen-max"]},
     "Moonshot": {"base": "https://api.moonshot.cn/v1",
@@ -111,6 +116,14 @@ class AISettingsPopup(ModalView):
             cursor_color=theme.VFD_CYAN, padding=[dp(8), dp(8)],
             hint_text='模型 ID（可直接输入任意兼容模型）', hint_text_color=theme.TEXT_MUTED)
         self._model_input.bind(text=self._on_model_text)
+        self._plan_row = BoxLayout(size_hint_y=None, spacing=dp(6))
+        self._login = Button(text='使用 ChatGPT 登录', font_size=dp(13))
+        self._logout = Button(text='退出登录', font_size=dp(13))
+        self._login.bind(on_release=lambda _: self._plan_action('login'))
+        self._logout.bind(on_release=lambda _: self._plan_action('logout'))
+        self._plan_row.add_widget(self._login)
+        self._plan_row.add_widget(self._logout)
+        form.add_widget(self._plan_row)
         form.add_widget(self._key)
         form.add_widget(self._base)
         form.add_widget(self._model_input)
@@ -204,6 +217,8 @@ class AISettingsPopup(ModalView):
             if info and info["base"].rstrip("/") == base:
                 prov = name
                 break
+        if prov == PLAN_NAME and not self._cfg.uses_chatgpt:
+            prov = '自定义'
         self._render_models(prov)
         self._active_provider = prov
         self._refresh_provider_buttons()
@@ -286,15 +301,73 @@ class AISettingsPopup(ModalView):
         self._model_input.text = model
         self._render_models(name)
         self._refresh_provider_buttons()
-        self._status.text = f'已选择 {name}，模型可手填；保存后生效'
+        self._status.text = ('登录并授权使用 ChatGPT 套餐额度，选择模型后保存'
+                             if name == PLAN_NAME else f'已选择 {name}，模型可手填；保存后生效')
+
+    def _plan_action(self, action):
+        import threading
+        self._model_request += 1
+        current = self._model_request
+        for button in (self._login, self._logout, self._fetch_btn):
+            button.disabled = True
+        self._status.text = '请在浏览器授权后返回 TalkApp' if action == 'login' else '处理中…'
+
+        def finish(catalog, message):
+            if current != self._model_request:
+                return
+            self._refresh_provider_buttons()
+            if catalog:
+                if self._model_input.text not in catalog:
+                    self._select_model(next(iter(catalog)))
+                self._populate_models(list(catalog), catalog)
+            if action == 'logout':
+                self._select_model('')
+                self._model_grid.clear_widgets()
+            self._status.text = message
+
+        def worker():
+            catalog = {}
+            try:
+                if action == 'logout':
+                    openai_plan.sign_out()
+                    message = '已退出 ChatGPT 登录'
+                else:
+                    if action == 'login':
+                        openai_plan.sign_in()
+                    catalog = openai_plan.models()
+                    message = '已连接 ChatGPT 套餐，选择模型后保存'
+            except openai_plan.PlanError as exc:
+                message = str(exc)
+            except Exception:
+                message = 'ChatGPT 操作失败，请检查网络、授权及模型列表'
+            Clock.schedule_once(lambda _: finish(catalog, message))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_provider_buttons(self):
+        plan = self._active_provider == PLAN_NAME
+        for widget in (self._key, self._base):
+            widget.disabled = plan
+            widget.opacity = int(not plan)
+            widget.height = 0 if plan else dp(64)
+        self._plan_row.height = dp(42) if plan else 0
+        self._plan_row.opacity = int(plan)
+        self._plan_row.disabled = not plan
+        if plan:
+            linked = openai_plan.connected()
+            self._login.disabled = False
+            self._login.text = '重新登录 ChatGPT' if linked else '使用 ChatGPT 登录'
+            self._logout.disabled = not linked
+            self._fetch_btn.disabled = not linked
+            self._fetch_btn.text = '读取 ChatGPT 套餐模型'
         for name, button in self._provider_buttons.items():
             active = name == self._active_provider
             button.background_color = theme.VFD_BLUE if active else theme.PANEL_RAISED
             button.color = theme.CHASSIS if active else theme.TEXT_SECONDARY
 
     def _fetch_models(self):
+        if self._active_provider == PLAN_NAME:
+            return self._plan_action('models')
         import threading
         import httpx
         base = self._base.children[0].text.strip().rstrip('/')
@@ -351,6 +424,9 @@ class AISettingsPopup(ModalView):
 
     def _test(self):
         self._read()
+        if self._cfg.uses_chatgpt and not self._cfg.model:
+            self._status.text = '请登录 ChatGPT 并选择模型'
+            return
         if not self._cfg.is_configured:
             self._status.text = "[color=ff4444]请先填写 key / base / model[/color]"
             return
@@ -363,7 +439,7 @@ class AISettingsPopup(ModalView):
 
         def worker():
             try:
-                if provider_base(config[1]) == OPENCODE_GO_BASE:
+                if provider_base(config[1]) == OPENCODE_GO_BASE or (not config[0] and config[1] == openai_plan.PLAN):
                     cfg = LLMConfig(api_key=config[0], api_base_url=config[1], model=config[2],
                                     max_output_tokens=512)
                     txt = stream_reply(cfg, [('user', '回复 ok', None)], lambda _: None, threading.Event())

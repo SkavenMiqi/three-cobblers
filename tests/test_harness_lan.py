@@ -10,6 +10,60 @@ from talkapp.pairing_qr import validate_invitation
 
 
 class HarnessLanTests(unittest.TestCase):
+    def test_offline_delivery_waits_for_owned_child_and_resumes_after_restart(self):
+        from types import SimpleNamespace
+        from threading import Event
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scope, peer, mid = 'b' * 32, 'paired', 'msg_' + 'a' * 32
+            job = (peer, str(root), scope, 'ses_original', mid)
+            phone = root / 'lan-phone.json'
+            phone.write_text(json.dumps({'token_hash': peer}))
+            rows = [dict(type='user', id=mid), dict(type='assistant', content=[
+                dict(type='tool', name='subagent', state={'metadata': {'sessionID': 'ses_child', 'status': 'running'}}),
+                dict(type='text', text='正在咨询')]), dict(type='idle', outcome='succeeded')]
+            def request(method, path):
+                self.assertEqual(method, 'get')
+                self.assertTrue(path.startswith('/api/session/ses_original'))
+                if '/message?' in path:
+                    return rows[::-1]
+                if path.endswith('/permission'):
+                    return []
+                return dict(id='ses_original', location={'directory': str(root)})
+            def tick():
+                host = SimpleNamespace(root=root, directory=str(root), peer_file=phone, stop=Event(), request=request)
+                host.task_result = harness_lan.HarnessHost.task_result.__get__(host)
+                harness_lan.HarnessHost.deliver_pending(host)
+            harness_events.track(root, job)
+            tick()
+            self.assertEqual(harness_events.waiting_scopes(root, peer, str(root)), [])
+            answer = '最终回复🙂' * 2800
+            rows.extend([dict(type='synthetic', metadata={'source': 'subagent', 'childID': 'ses_child'}),
+                         dict(type='assistant', content=[dict(type='text', text=answer)]),
+                         dict(type='idle', outcome='succeeded'), dict(type='user', id='other'),
+                         dict(type='assistant', content=[dict(type='text', text='电脑私聊')])])
+            tick()
+            tick()
+            harness_events.complete(root, job, '重复回执')
+            self.assertEqual(harness_events.waiting_scopes(root, peer, str(root)), [scope])
+            self.assertEqual(harness_events.collect(root, 'other', str(root), scope, 0), [])
+            cursor, received = 0, []
+            with sqlite3.connect(':memory:') as db:
+                while batch := harness_events.collect(root, peer, str(root), scope, cursor):
+                    self.assertEqual(batch, harness_events.collect(root, peer, str(root), scope, cursor))
+                    received.extend(row[3].split('\n', 1)[1] for row in harness_events.receive(db, scope, batch))
+                    cursor = harness_events.phone_inbox(db, scope=scope)
+            self.assertEqual(''.join(received), '已完成\n电脑会话：ses_original\n\n' + answer)
+            self.assertFalse(harness_events.pending(root, peer, str(root)))
+
+    def test_unrelated_synthetic_turn_cannot_leak_into_phone_answer(self):
+        _, parts, _, interrupted = harness_lan.task_turn([
+            dict(type='synthetic', metadata={'source': 'subagent', 'childID': 'ses_other'}),
+            dict(type='assistant', content=[dict(type='text', text='private')])])
+        self.assertTrue(interrupted)
+        self.assertFalse(parts)
+
     def test_newer_phone_bundle_downloads_once_and_never_runs(self):
         import base64, hashlib
         from talkapp.harness_setup import VERSION
@@ -99,6 +153,14 @@ class HarnessLanTests(unittest.TestCase):
                 self.assertEqual(len(sent), 1)
                 self.assertIn('编译，不上传', sent[0])
                 self.assertIn('项目背景', sent[0])
+                host.deliver_pending()
+                scopes = []
+                self.assertTrue(harness_lan.configure(phone, inbox=True, pending_scopes=scopes))
+                self.assertEqual(scopes, [target[1]])
+                batch = harness_lan.call(phone, 'inbox', scope=target[1], after=0)
+                self.assertEqual(len(batch), 1)
+                self.assertIn('new result', batch[0]['text'])
+                self.assertNotIn('desktop only', batch[0]['text'])
             finally:
                 host.close()
                 host.worker.join(4)

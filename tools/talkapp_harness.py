@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -123,7 +124,11 @@ def main():
                     print('手机委派已绑定：', info.get('title'), model_label(info.get('model')), flush=True)
                 except (ValueError, OSError, KeyError):
                     print('已配对。请在目标工程的 OpenCode 会话说「连接手机」接管委派。', flush=True)
-            time.sleep(1)
+            try:
+                host.deliver_pending()
+            except (sqlite3.Error, OSError):
+                pass  # A temporarily busy outbox must not stop the LAN service.
+            time.sleep(3)
     except KeyboardInterrupt:
         pass
     finally:

@@ -101,6 +101,11 @@ def cached_input_tokens(usage):
 def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False, task='chat', on_usage=None,
                  tools=None, on_tools=None, api_messages=None, session_id=None):
     config.validate()
+    if getattr(config, 'uses_chatgpt', False):
+        from .openai_plan import stream
+        messages = api_messages if api_messages is not None else messages_for_api(
+            rows, config.system_prompt if prompt is None else prompt, prepared=prepared)
+        return stream(config, messages, tools, cancel, on_delta, on_tools, on_usage, task)
     base = provider_base(config.api_base_url)
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     opencode_go = base == OPENCODE_GO_BASE
@@ -132,15 +137,43 @@ def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False,
     received_response = False
     usage = {}
     tool_calls = {}
+    finish_reason = None
+    reasoning_seen = False
+
+    def check_completion(calls):
+        if cancel.is_set():
+            return
+        if calls and finish_reason == 'length':
+            raise ValueError('工具参数达到本轮输出上限，未执行这批调用。请缩小任务范围后重试。')
+        if text.strip() or calls or on_tools is None:
+            return
+        details = usage.get('completion_tokens_details') or {}
+        reasoning = reasoning_seen or bool(details.get('reasoning_tokens'))
+        if finish_reason == 'length':
+            stage = '推理阶段已达到' if reasoning else '已达到'
+            raise ValueError(f'{stage}本轮输出上限（{config.max_output_tokens} tokens），尚未生成正文。请缩小任务范围或调整输出预留。')
+        if finish_reason == 'content_filter':
+            raise ValueError('服务商过滤了本轮回复（content_filter），没有返回正文。')
+        if finish_reason == 'tool_calls':
+            raise ValueError('接口标记了工具调用，但缺少工具数据，本轮未执行新操作。')
+        if reasoning:
+            raise ValueError('本轮只有推理，没有收到最终正文。请重试或简化任务。')
+        raise ValueError('模型接口返回空回复，没有正文或工具调用。请重试；若反复出现，请检查服务商状态。')
     try:
         with urllib.request.urlopen(request, timeout=60, context=ssl.create_default_context(cafile=certifi.where())) as response:
             received_response = True
             if "text/event-stream" not in response.headers.get("Content-Type", ""):
                 payload = json.load(response)
                 usage = payload.get('usage') or {}
-                text = payload["choices"][0]["message"].get("content") or ""
+                choice = (payload.get('choices') or [{}])[0]
+                message = choice.get('message') or {}
+                finish_reason = choice.get('finish_reason')
+                reasoning_seen = bool(message.get('reasoning_content') or message.get('reasoning'))
+                text = message.get('content') or ''
+                calls = message.get('tool_calls') or []
+                check_completion(calls)
                 if on_tools:
-                    on_tools(payload['choices'][0]['message'].get('tool_calls') or [])
+                    on_tools(calls)
                 if not cancel.is_set():
                     on_delta(text)
                 return text
@@ -162,7 +195,9 @@ def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False,
                 choices = payload.get("choices") or []
                 if choices and choices[0].get('finish_reason'):
                     finished = True
-                event_delta = (choices[0].get('delta') or {}) if choices else {}
+                    finish_reason = choices[0]['finish_reason']
+                event_delta = (choices[0].get('delta') or choices[0].get('message') or {}) if choices else {}
+                reasoning_seen |= bool(event_delta.get('reasoning_content') or event_delta.get('reasoning'))
                 delta = event_delta.get('content')
                 for call in event_delta.get('tool_calls') or []:
                     index = call.get('index', 0)
@@ -225,5 +260,6 @@ def stream_reply(config, rows, on_delta, cancel, *, prompt=None, prepared=False,
     if not cancel.is_set() and not finished:
         raise ValueError('连接提前结束，已保存部分回答，可重试')
     if on_tools and not cancel.is_set():
+        check_completion(tool_calls)
         on_tools([tool_calls[index] for index in sorted(tool_calls)])
     return text

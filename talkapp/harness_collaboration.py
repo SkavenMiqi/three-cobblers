@@ -123,8 +123,12 @@ def delegate(root, conversation, args, cancel, *, observed=None, request_id=None
             if cancel.wait(1.5):
                 break
             state = harness_lan.call(root, 'read', scope=conversation)
+            if state['latest_user'] != 'msg_' + payload['id'] and state.get('auto_delivery'):
+                return {'status': '已提交，结果将自动回到原对话。'}
             if state['permission']:
                 return {'status': '等待授权，未确认完成', 'permission': state['permission']}
+            if state.get('auto_delivery'):
+                return {'status': '电脑已接单，结果将自动回到本对话。'}
             if state['finished'] and state['latest_user'] != before['latest_user'] and state['latest_user']:
                 return {'status': state['finished'], 'answer': state['answer'][:2400]}
         return {'status': '已提交，尚未确认完成；不重复发送'}

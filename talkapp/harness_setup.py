@@ -6,7 +6,7 @@ BUNDLE = 'talkapp-harness-backend.zip'
 BUNDLE_ASSET = 'talkapp-harness-backend.harnessbundle'
 ADB_READ = f'adb shell run-as org.skaven.talkapp cat files/{FILENAME}'
 
-VERSION = 5
+VERSION = 6
 FIRST_SETUP = f'''TalkApp · Harness 首次连接清单（版本 {VERSION}）
 
 推荐：手机首页 Harness → 下载电脑迷你包。新电脑打开手机显示的局域网地址，查看版本和下载地址，核对手机显示的 SHA-256 后，在目标 OpenCode 会话的工程目录执行：

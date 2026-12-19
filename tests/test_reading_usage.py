@@ -15,6 +15,29 @@ from talkapp.reading import read_document, fetch_page, search_web, select_passag
 
 
 class ReadingUsageTests(unittest.TestCase):
+    def test_science_formula_boundaries(self):
+        from talkapp.formulas import segments
+        self.assertEqual(list(segments(r'\ce{SO4^{2-}}')), [(True,r'\ce{SO4^{2-}}')])
+        for tex in (r'\ce{2H2 + O2 -> 2H2O}', r'\int_0^1 \sqrt{x} dx',
+                    r'\begin{pmatrix}a&b\\c&d\end{pmatrix}', r'NPV=\sum_{t=0}^T\frac{C_t}{(1+r)^t}'):
+            self.assertEqual(list(segments('例：\\[\n' + tex + '\n\\]。')), [(False,'例：'),(True,tex),(False,'。')])
+            self.assertEqual(list(segments('$$' + tex + '$$')), [(True,tex)])
+        for literal in (r'`$\sqrt{x}$`', r'价格 $12 和 $30', r'\(h_{fe}\)', r'未完 \[\frac{x}'):
+            self.assertEqual(list(segments(literal)), [(False,literal)])
+
+    def test_electronics_subscripts_in_chat_and_annotations(self):
+        from talkapp.markdown_view import inline
+        self.assertEqual(inline(r'**\(h_{re}v_{ce}\)**'), '[b]h[sub]re[/sub]v[sub]ce[/sub][/b]')
+        self.assertEqual(inline(r'h\_fe × v\_ce'), 'h[sub]fe[/sub] × v[sub]ce[/sub]')
+        self.assertEqual(inline(r'$I_C = \beta I_B$'), 'I[sub]C[/sub] = β I[sub]B[/sub]')
+        self.assertIn('10[sup]-3[/sup]', inline(r'\(10^{-3}\)'))
+        self.assertEqual(inline('Vᵢ'), 'V[sub]i[/sub]')
+        self.assertEqual(inline(r'h\_{FE}'), 'h[sub]FE[/sub]')
+        self.assertEqual(inline('价格$10到$20'), '价格$10到$20')
+        for literal in (r'`h_{fe}`', 'sensor_id', 'https://example.org/h_fe', 'V_GS.py', 'h_fe_extra'):
+            self.assertNotIn('[sub]', inline(literal))
+        self.assertIn('[ref=https://example.org/h_fe]', inline('[参数](https://example.org/h_fe)'))
+
     def test_search_retry_reuses_recent_topic(self):
         retry = '再搜一次，这次配套了工具'
         rows = [('assistant', '先用 2N7000 做开关练习。', None),

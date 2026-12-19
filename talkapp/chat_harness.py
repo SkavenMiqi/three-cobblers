@@ -333,11 +333,59 @@ class HarnessMixin:
         self.harness_observe_pending = True
         inbox_ready = self.harness_inbox_ready
 
+        def receive_other(scopes):
+            from . import chat_sync
+            replica = chat_sync.identity(self.history.db)
+            wanted = set(scopes) - {target_scope}
+            if not wanted:
+                return
+            for cid, in self.history.db.execute('SELECT id FROM chats WHERE temporary=0'):
+                scope = harness_collaboration.scope(replica, cid)
+                if scope not in wanted:
+                    continue
+                other = (harness[0], scope)
+                try:
+                    box = self.harness_inbox_scope(other)
+                    if self.harness_inbox_scope(harness) != box_scope:
+                        return
+                    cursor = harness_events.phone_inbox(self.history.db, scope=box)
+                except (OSError, ValueError, KeyError):
+                    return
+                self.harness_observe_pending = True
+
+                def fetch():
+                    batch = []
+                    try:
+                        batch = harness_lan.call(other[0], 'inbox', scope=scope, after=cursor)
+                    except (OSError, ValueError, KeyError):
+                        pass
+
+                    def save(_):
+                        self.harness_observe_pending = False
+                        if self.closed or not batch:
+                            return
+                        try:
+                            if self.harness_inbox_scope(other) != box:
+                                return
+                            added = harness_events.receive(self.history.db, box, batch)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            return
+                        if added and self.chat_id == cid:
+                            self.harness_reports_dirty = True
+                            if not self.busy:
+                                self.render()
+                        elif added and not self.busy:
+                            self.notice('其他对话收到电脑回执')
+                    Clock.schedule_once(save)
+                threading.Thread(target=fetch, daemon=True).start()
+                return  # One extra conversation per tick; next cursor acknowledges the batch.
+
         def sync():
             ok = False
             messages = []
+            waiting = []
             try:
-                inbox = harness_lan.configure(harness[0], inbox=True)
+                inbox = harness_lan.configure(harness[0], inbox=True, pending_scopes=waiting)
                 ok = (rows is None or (unchanged and inbox_ready == inbox)
                       or harness_collaboration.observe(*harness, revision, rows))
                 if ok and inbox and target_scope:
@@ -353,6 +401,8 @@ class HarnessMixin:
                     self.set_harness_status(ok)
                     self.harness_observe_ack = snapshot if ok else None
                     self.harness_inbox_ready = inbox if ok else False
+                    if ok and inbox and target_scope and waiting:
+                        receive_other(waiting)
                     if messages:
                         try:
                             if box_scope != self.harness_inbox_scope(harness):

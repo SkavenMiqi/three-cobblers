@@ -553,6 +553,11 @@ class ReplyMixin:
                                      *([web_tools.TOOL, web_tools.READ_TOOL] if ai_web else [])], ensure_ascii=False)
                 overhead = INSTRUCTIONS + schema
                 base_prompt = config.system_prompt + length_instruction + diagram.INSTRUCTIONS + progress_instruction
+                base_prompt += (r'公式用 LaTeX，行内用 \(...\)，复杂公式单独一行用 \[...\]，'
+                                r'化学反应式用 \[\ce{...}\]。公式不要放进代码块。')
+                if '记忆' in query and re.search('合并|整理|去重', query):
+                    base_prompt += ('\n个人记忆由后台增量整理，本轮没有批量编辑个人记忆的工具。不能用合并步骤代替合并记忆，'
+                                    '不要声称已经修改。可根据可见记忆给出简短整理建议，说明在设置与数据→个人记忆中可编辑。')
                 if harness:
                     base_prompt += harness_collaboration.INSTRUCTIONS
                 if use_memory:

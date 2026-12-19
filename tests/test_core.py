@@ -13,6 +13,22 @@ from talkapp.storage import Config, History
 
 
 class CoreTests(unittest.TestCase):
+    def test_go_deepseek_empty_completions_are_distinguishable(self):
+        config = Config(api_key='test', api_base_url='https://opencode.ai/zen/go', model='deepseek-v4.1-flash')
+        for reason, delta, expected in [('length', {'reasoning_content': 'private'}, '输出上限'),
+                                        ('content_filter', {}, '过滤'), ('stop', {}, '空回复'),
+                                        ('stop', {'reasoning_content': 'private'}, '只有推理'),
+                                        ('tool_calls', {}, '缺少工具')]:
+            for stream in (True, False):
+                with self.subTest(reason=reason, stream=stream):
+                    payload = json.dumps({'choices': [{'finish_reason': reason, 'delta' if stream else 'message': delta}]})
+                    response = io.BytesIO((f'data: {payload}\n\ndata: [DONE]\n' if stream else payload).encode())
+                    response.headers = {'Content-Type': 'text/event-stream' if stream else 'application/json'}
+                    with patch('urllib.request.urlopen', return_value=response), self.assertRaisesRegex(ValueError, expected) as raised:
+                        stream_reply(config, [('user','帮我合并下记忆吧，现在记忆有点杂',None)],
+                                     lambda _: None, threading.Event(), on_tools=lambda _: None)
+                    self.assertNotIn('private', str(raised.exception))
+
     def test_opencode_go_403_shows_provider_reason_without_key(self):
         config = Config(api_key='test-key', api_base_url='https://opencode.ai/zen/go', model='deepseek-v4.1-flash')
         body = b'{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required for test-key."}}'

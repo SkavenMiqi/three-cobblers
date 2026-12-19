@@ -3,10 +3,11 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 from pathlib import Path
 
-from . import lan_pairing as lan, opencode_tasks
+from . import harness_events, lan_pairing as lan, opencode_tasks
 from .harness_setup import VERSION, BUNDLE_ASSET
 
 PORT = 47632
@@ -39,6 +40,37 @@ def model_label(model):
         return '未指定（跟随电脑默认设置）'
     return '/'.join(filter(None, [model.get('providerID'), model['id']])) + (
         ' · ' + model['variant'] if model.get('variant') else '')
+
+
+def task_turn(rows):
+    """Only follow synthetic continuations spawned by this exact phone turn."""
+    children, parts = set(), []
+    model = outcome = None
+    for row in rows:
+        kind = row['type']
+        if kind == 'synthetic':
+            meta = row.get('metadata') or {}
+            if meta.get('source') != 'subagent' or meta.get('childID') not in children:
+                return model, parts, outcome, True
+            children.remove(meta['childID'])
+            parts, outcome = [], None
+        elif kind == 'user':
+            return model, parts, outcome, True
+        elif kind == 'idle':
+            outcome = row.get('outcome')
+            if not children or outcome != 'succeeded':
+                break
+            outcome = None
+        elif kind == 'assistant':
+            model = row.get('model') or model
+            for part in row.get('content', []):
+                if part.get('type') == 'tool' and part.get('name') == 'subagent':
+                    meta = (part.get('state') or {}).get('metadata') or {}
+                    if meta.get('status') == 'running' and meta.get('sessionID'):
+                        children.add(meta['sessionID'])
+                if part.get('type') == 'text' and part.get('text', '').strip():
+                    parts.append(part['text'])
+    return model, parts, outcome, False
 
 
 class HarnessHost(lan.PairingHost):
@@ -77,7 +109,7 @@ class HarnessHost(lan.PairingHost):
                         return
                 value = self.chat(args)
             lan._frame(connection, {'ok': True, 'data': value}, limit=160000)
-        except (ValueError, OSError, KeyError, TypeError, opencode_tasks.subprocess.SubprocessError):
+        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, opencode_tasks.subprocess.SubprocessError):
             lan._frame(connection, {'ok': False}, limit=160000)
 
     def desktop_task(self, args, file, state, peer):
@@ -99,10 +131,11 @@ class HarnessHost(lan.PairingHost):
             if key in submitted:
                 return submitted[key] and task.get('key') == key and task.get('session') == sid
             mid = 'msg_' + key
-            state.update(directory=self.directory, desktop_task=dict(session=sid, peer=peer, message=mid, key=key))
+            state.update(directory=self.directory, desktop_task=dict(session=sid, peer=peer, message=mid, key=key, auto_delivery=True))
             submitted[key] = False
             lan._save(file, json.dumps(state).encode())
             context = state.get('observed', []) if state.get('observed_peer') == peer else []
+            harness_events.track(self.root, (peer, self.directory, args['scope'], sid, mid))
             queued = self.request('post', base + '/prompt', {'id': mid, 'delivery': 'queue',
                 'text': opencode_tasks.prompt('【手机委派】' + text, context)})
             if queued.get('id') != mid:
@@ -115,6 +148,12 @@ class HarnessHost(lan.PairingHost):
                 raise ValueError('授权会话已切换')
             return dict(empty, answer=label)
         mid = task['message']
+        return self.task_result(args, sid, mid, label)
+
+    def task_result(self, args, sid, mid, label):
+        op = args['action']
+        base = '/api/session/' + sid
+        empty = dict(lines=[], latest_user=None, finished=None, answer='', permission=None)
         rows = self.request('get', base + '/message?limit=100&order=desc')
         index = next((i for i, row in enumerate(rows) if row.get('id') == mid and row['type'] == 'user'), None)
         if index is None:
@@ -123,19 +162,13 @@ class HarnessHost(lan.PairingHost):
             queued = self.request('get', base + '/inbox')
             if any(row.get('id') == mid for row in queued):
                 return dict(empty, latest_user=mid, answer=label + '\n等待电脑当前工作结束。')
-            return dict(empty, answer=label + '\n未找到该任务的近期记录，请在电脑会话核对。')
+            if len(rows) >= 100:
+                rows = self.request('get', base + '/message?limit=1000&order=desc')
+                index = next((i for i, row in enumerate(rows) if row.get('id') == mid and row['type'] == 'user'), None)
+            if index is None:
+                return dict(empty, answer=label + '\n未找到该任务的近期记录，请在电脑会话核对。')
         # Only expose this phone turn, never adjacent desktop messages or their permissions.
-        parts, model, outcome, interrupted = [], None, None, False
-        for row in reversed(rows[:index]):
-            if row['type'] == 'idle':
-                outcome = row.get('outcome')
-                break
-            if row['type'] == 'user':
-                interrupted = True
-                break
-            if row['type'] == 'assistant':
-                model = row.get('model') or model
-                parts.extend(p['text'] for p in row.get('content', []) if p.get('type') == 'text')
+        model, parts, outcome, interrupted = task_turn(reversed(rows[:index]))
         if model:
             label += '\n实际回复模型：' + model_label(model)
         permissions = [] if outcome or interrupted else self.request('get', base + '/permission')
@@ -150,10 +183,34 @@ class HarnessHost(lan.PairingHost):
         result = {'succeeded': '已完成', 'failed': '执行失败', 'interrupted': '执行中断'}.get(outcome)
         if interrupted:
             result = '会话已收到新指令，请在电脑核对结果'
-        return dict(empty, latest_user=mid, finished=result, answer=label + '\n\n' + '\n'.join(parts)[-2000:],
+        text = '\n'.join(parts)
+        if result and not text:
+            text = '电脑未返回文字，请检查电脑会话中的执行状态。'
+        return dict(empty, latest_user=mid, finished=result, answer=label + '\n\n' + (text if op == 'deliver' else text[-2000:]),
                     permission={'id': permission['id'], 'description': label + '\n' + json.dumps(
                         {k: permission[k] for k in ('permission', 'patterns', 'action', 'resource') if k in permission},
                         ensure_ascii=False)[:1200]} if permission else None)
+
+    def deliver_pending(self):
+        peer = (lan._load(self.peer_file) or {}).get('token_hash')
+        if not peer:
+            return
+        for job in harness_events.pending(self.root, peer, self.directory):
+            if self.stop.is_set():
+                return
+            sid, mid = job[-2:]
+            try:
+                info = session_info(self.request, self.directory, sid)
+                label = f"电脑会话：{info.get('title') or sid}"
+                state = self.task_result({'action': 'deliver'}, sid, mid, label)
+                if state['finished']:
+                    harness_events.complete(self.root, job, state['finished'] + '\n' + state['answer'])
+                elif state['permission']:
+                    harness_events.permission_notice(self.root, job, state['permission']['id'])
+                elif not state['latest_user']:
+                    harness_events.missing(self.root, job)
+            except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, opencode_tasks.subprocess.SubprocessError):
+                continue  # Temporary OpenCode outage: never re-submit the prompt.
 
     def chat(self, args):
         if args.get('action') == 'configure':
@@ -175,6 +232,8 @@ class HarnessHost(lan.PairingHost):
                     result['available_version'] = offered
             if args.get('inbox') is True:
                 result['inbox'] = True
+                if args.get('pending_scopes') is True:
+                    result['pending_scopes'] = harness_events.waiting_scopes(self.root, settings['peer']['token_hash'], self.directory)
             return result
         if args.get('action') == 'bundle_update':
             version = args.get('version')
@@ -219,7 +278,10 @@ class HarnessHost(lan.PairingHost):
             if op == 'observe':
                 return True
         if scope and op in ('send', 'read', 'decision'):
-            return self.desktop_task(args, session_file, state, settings['peer']['token_hash'])
+            value = self.desktop_task(args, session_file, state, settings['peer']['token_hash'])
+            if op == 'read' and value.get('latest_user') and value['latest_user'] != 'unbound':
+                value['auto_delivery'] = bool((state.get('desktop_task') or {}).get('auto_delivery'))
+            return value
         if op == 'send':
             text, key = args.get('text'), args.get('id')
             if not isinstance(text, str) or not text.strip() or len(text.encode('utf-8')) > 8000 or not lan._hex(key, 32):
@@ -303,14 +365,17 @@ class HostUnavailable(ValueError):
     """The configured LAN endpoint could not be reached."""
 
 
-def configure(root, *, inbox=False, updates=None):
+def configure(root, *, inbox=False, updates=None, pending_scopes=None):
     try:
-        result = call(root, 'configure', manifest=MANIFEST, bundle_version=VERSION, **({'inbox': True} if inbox else {}))
+        result = call(root, 'configure', manifest=MANIFEST, bundle_version=VERSION, **({'inbox': True} if inbox else {}),
+                      **({'pending_scopes': True} if pending_scopes is not None else {}))
     except OSError:
         raise HostUnavailable('找不到 Harness，请检查电脑后台和局域网。') from None
     except (ValueError, KeyError):
         raise ValueError('已保存配对，但未能配置 Harness；请检查电脑后台是否已更新并运行。') from None
     if isinstance(result, dict):
+        if pending_scopes is not None:
+            pending_scopes.extend(s for s in result.pop('pending_scopes', []) if lan._hex(s, 32))
         available = result.pop('available_version', None)
         if result.pop('download_version', None) == VERSION:
             try:
